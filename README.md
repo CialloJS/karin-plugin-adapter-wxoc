@@ -28,6 +28,7 @@ pnpm add karin-plugin-adapter-wxoc
 | `#Claw禁用/启用[序号]` | 禁用或启用账号 |
 | `#Claw检查更新` | 检查插件是否有新版本（仅主人） |
 | `#Claw更新` | 更新插件并自动重启（仅主人） |
+| `#测试消息` | 依次发送各类型消息并汇报结果（仅主人） |
 
 ## 配置
 
@@ -48,7 +49,7 @@ pnpm add karin-plugin-adapter-wxoc
   "typingTtl": 180000,
   "debug": false,
   "autoUpdate": true,
-  "updateCheckInterval": 21600000,
+  "updateCron": "0 */6 * * *",
   "botAvatar": "",
   "userAvatar": "",
   "accounts": []
@@ -72,6 +73,7 @@ src/
 │   └── index.ts     # 账号管理 Manager
 ├── apps/
 │   ├── account.ts   # 账号管理指令
+│   ├── test.ts      # 消息类型测试指令
 │   └── update.ts    # 插件更新指令
 ├── core/
 │   ├── aes.ts       # AES 加解密
@@ -81,7 +83,9 @@ src/
 │   └── update.ts    # 插件更新与自动更新
 ├── utils/
 │   ├── common.ts    # 通用工具
-│   └── config.ts    # 配置读写
+│   ├── config.ts    # 配置读写
+│   └── http.ts      # 请求封装
+├── app.ts           # 本地开发入口
 ├── dir.ts           # 目录信息
 ├── index.ts         # 插件入口
 ├── types.ts         # 共享类型

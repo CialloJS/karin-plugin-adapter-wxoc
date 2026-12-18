@@ -26,14 +26,24 @@ import type {
   UserInfo,
 } from 'node-karin'
 import { isTokenInvalid, WechatClient } from '@/adapter/client'
+import type { IlinkError } from '@/adapter/client'
 import { nodeElements, parseItems, toBatches } from '@/adapter/convert'
 import { history } from '@/core/history'
 import { state } from '@/core/state'
-import { sanitizeLog } from '@/core/media'
 import { dir } from '@/dir'
 import { msgId, sleep, uuid } from '@/utils/common'
 import { http } from '@/utils/http'
-import type { Account, Config, IlinkMessage, OfflineCallback, SendMessageResponse, TypingState } from '@/types'
+import type { Account, Config, IlinkMessage, OfflineCallback, SendMessageResponse } from '@/types'
+
+/** 正在输入状态 */
+interface TypingState {
+  ticket: string
+  contextToken: string
+  expire: number
+  timer: NodeJS.Timeout
+  autoStop: NodeJS.Timeout
+  owners: Set<string>
+}
 
 /** 微信Claw适配器 */
 export class WechatAdapter extends AdapterBase {
@@ -48,7 +58,7 @@ export class WechatAdapter extends AdapterBase {
   #offline: OfflineCallback
   /** 消息去重缓存 */
   #seen = new Map<string, number>()
-  /** 消息缓存 供 getMsg 使用 */
+  /** 消息缓存 */
   #cache = new Map<string, MessageResponse>()
   /** 正在输入状态 */
   #typing = new Map<string, TypingState>()
@@ -58,7 +68,7 @@ export class WechatAdapter extends AdapterBase {
     this.#cfg = cfg
     this.#offline = offline
     this.data = account
-    this.client = new WechatClient({ cfg, token: account.token })
+    this.client = new WechatClient({ cfg, botId: account.botId, token: account.token, baseUrl: account.baseUrl })
 
     this.adapter.name = 'WeixinClaw'
     this.adapter.version = dir.version
@@ -73,14 +83,14 @@ export class WechatAdapter extends AdapterBase {
     this.account.uin = account.botId
     this.account.name = account.nickname || account.botId
     this.account.avatar = cfg.botAvatar
-    /** karin 预留的原生方法出口 指向适配器自身 供 e.bot.super 调用扩展方法 */
+    /** 供 e.bot.super 调用扩展方法 */
     this.super = this
   }
 
   /** 注册并启动消息轮询 */
   async start (): Promise<void> {
     this.adapter.index = registerBot('other', this)
-    /** 通知服务端上线 不阻塞启动 */
+    /** 通知上线 不阻塞 */
     this.client.notify(true).catch(() => { })
     this.#poll()
   }
@@ -89,7 +99,7 @@ export class WechatAdapter extends AdapterBase {
   async destroy (): Promise<void> {
     this.stop = true
     unregisterBot('index', this.adapter.index)
-    /** 通知服务端下线 不阻塞 */
+    /** 通知下线 不阻塞 */
     this.client.notify(false).catch(() => { })
   }
 
@@ -111,7 +121,7 @@ export class WechatAdapter extends AdapterBase {
   /** 消息轮询 */
   async #poll (): Promise<void> {
     let errors = 0
-    /** 下轮长轮询超时 优先使用服务端建议值 */
+    /** 优先用服务端建议的超时 */
     let pollTimeout = this.#cfg.longPollTimeout
 
     while (!this.stop) {
@@ -122,7 +132,7 @@ export class WechatAdapter extends AdapterBase {
         if (errors >= 3) logger.bot('info', this.selfId, `[微信Claw] 网络恢复 (共重试${errors}次)`)
         errors = 0
 
-        /** 全部处理成功后才推进游标 避免处理失败丢消息 */
+        /** 全部成功后才推进游标 避免丢消息 */
         for (const msg of result.msgs || []) {
           if (this.stop) return
           await this.#onMessage(msg)
@@ -138,11 +148,10 @@ export class WechatAdapter extends AdapterBase {
           await this.#offline(this.selfId, `登录凭证已失效: ${message}`)
           return
         }
-        if (/timeout/i.test(message) || (error as Error).name === 'AbortError') continue
 
         errors++
         const ms = Math.min(errors * 5000, 300000)
-        /** 前3次逐条报 之后每10次汇总一条 避免刷屏 */
+        /** 前3次逐条报 之后每10次汇总 避免刷屏 */
         if (errors <= 3 || errors % 10 === 0) {
           logger.bot('warn', this.selfId, `[微信Claw] 轮询断开 (第${errors}次重连 休眠${ms / 1000}s): ${message}`)
         }
@@ -161,11 +170,11 @@ export class WechatAdapter extends AdapterBase {
     if (this.#seen.has(dedupKey)) return
 
     if (msg.context_token) await state.setContext(this.selfId, userId, msg.context_token)
-    /** 记录联系人昵称 供好友列表使用 */
+    /** 记录联系人昵称 */
     if (msg.from_user_name) await state.setContact(this.selfId, userId, msg.from_user_name)
 
     /** 引用还原 仅携带 svr_id 时从本地缓存取 */
-    const { elements } = await parseItems(
+    const elements = await parseItems(
       this.#cfg,
       this.client,
       msg.item_list,
@@ -204,21 +213,26 @@ export class WechatAdapter extends AdapterBase {
     }
   }
 
-  /** 缓存消息 内存快路径 + 持久化到 Redis 供 getMsg / 引用消息 / 历史消息获取 */
-  #cacheMessage (raw: MessageResponse): void {
+  /** 写入内存缓存 10 分钟过期 上限 100 条 */
+  #remember (raw: MessageResponse): void {
     this.#cache.set(raw.messageId, raw)
     setTimeout(() => this.#cache.delete(raw.messageId), 10 * 60 * 1000)
     while (this.#cache.size > 100) {
       const first = this.#cache.keys().next().value as string
       this.#cache.delete(first)
     }
+  }
+
+  /** 缓存消息 内存 + 历史存储 供 getMsg / 引用 / 历史消息用 */
+  #cacheMessage (raw: MessageResponse): void {
+    this.#remember(raw)
     history.save(this.selfId, raw).catch(error => {
       logger.bot('warn', this.selfId, `[微信Claw] 保存历史消息失败: ${(error as Error).message}`)
     })
   }
 
-  /** 发送消息 */
-  async sendMsg (contact: Contact, elements: Array<SendElement>, retryCount = 0): Promise<SendMsgResults> {
+  /** shortcut: 批次发到一半失败时 karin 外层重试会重发已发出的批次，出现重复消息时改为返回部分成功结果 */
+  async sendMsg (contact: Contact, elements: Array<SendElement>): Promise<SendMsgResults> {
     if (contact.scene !== 'friend') throw new Error('微信Claw仅支持好友私聊')
 
     const peerId = contact.peer
@@ -243,7 +257,7 @@ export class WechatAdapter extends AdapterBase {
 
       const messageId = String(results[0]?.msg?.message_id || results[0]?.message_id || uuid().slice(0, 20))
       if (this.#cfg.debug) {
-        logger.bot('debug', this.selfId, `[微信Claw] 发送消息: ${sanitizeLog(JSON.stringify(results))}`)
+        logger.bot('debug', this.selfId, `[微信Claw] 发送消息: ${JSON.stringify(results)}`)
       }
 
       /** 发送的消息也存入历史 */
@@ -258,10 +272,7 @@ export class WechatAdapter extends AdapterBase {
 
       return { messageId, time: Date.now(), rawData: results, message_id: messageId, messageTime: Date.now() }
     } catch (error) {
-      if (retryCount > 0) return this.sendMsg(contact, elements, retryCount - 1)
-
-      const message = (error as Error).message || ''
-      if (message.includes('ret=-2')) {
+      if ((error as IlinkError).ret === -2) {
         await state.clearContext(this.selfId, peerId)
         throw new Error('上下文 contextToken 已过期 请先让对方给你发一条消息')
       }
@@ -282,7 +293,7 @@ export class WechatAdapter extends AdapterBase {
     if (!messageId) throw new Error('合并转发消息为空')
 
     /** 缓存合成消息 供 getForwardMsg / sendLongMsg 使用 */
-    this.#cache.set(messageId, {
+    this.#remember({
       time: Date.now(),
       messageId,
       messageSeq: Number(messageId) || 0,
@@ -306,7 +317,7 @@ export class WechatAdapter extends AdapterBase {
     return this.sendMsg(contact, raw.elements)
   }
 
-  /** 构造资源ID 协议不支持仅上传 降级为实际发送合并转发 */
+  /** 协议不支持仅上传 降级为发送合并转发 */
   async createResId (contact: Contact, elements: Array<NodeElement>): Promise<string> {
     const { forwardId } = await this.sendForwardMsg(contact, elements)
     return forwardId
@@ -323,26 +334,27 @@ export class WechatAdapter extends AdapterBase {
     const root = path.join(dir.karinPath, 'data', 'downloads')
     await mkdir(root, { recursive: true })
 
+    let buffer: Buffer
+    let fileName = options?.fileName || ''
+
     if (options && 'base64' in options && options.base64) {
-      const fileName = options.fileName || createHash('md5').update(options.base64).digest('hex')
-      const filePath = path.join(root, fileName)
-      await writeFile(filePath, Buffer.from(options.base64, 'base64'))
-      return { filePath }
+      buffer = Buffer.from(options.base64, 'base64')
+      fileName ||= createHash('md5').update(options.base64).digest('hex')
+    } else if (options?.url) {
+      const response = await http({
+        url: options.url,
+        method: 'get',
+        responseType: 'arraybuffer',
+        timeout: this.#cfg.apiTimeout,
+      }, '下载文件失败')
+      buffer = Buffer.from(response.data as ArrayBuffer)
+      const ext = path.extname(new URL(options.url).pathname) || '.bin'
+      fileName ||= `${createHash('md5').update(buffer).digest('hex')}${ext}`
+    } else {
+      throw new Error('downloadFile 需要 url 或 base64')
     }
 
-    if (!options?.url) throw new Error('downloadFile 需要 url 或 base64')
-
-    const response = await http({
-      url: options.url,
-      method: 'get',
-      responseType: 'arraybuffer',
-    }, '下载文件失败')
-
-    const buffer = Buffer.from(response.data as ArrayBuffer)
-
-    const ext = path.extname(new URL(options.url).pathname) || '.bin'
-    const fileName = options.fileName || `${createHash('md5').update(buffer).digest('hex')}${ext}`
-    const filePath = path.join(root, fileName)
+    const filePath = path.join(root, path.basename(fileName))
     await writeFile(filePath, buffer)
     return { filePath }
   }
@@ -352,11 +364,13 @@ export class WechatAdapter extends AdapterBase {
     throw new Error('微信Claw协议不支持撤回消息')
   }
 
-  /** 获取消息 提供 messageId 时查缓存和历史文件未提供时返回该会话最新一条 */
+  /** 获取消息 不传 messageId 取会话最新一条 */
   async getMsg (contact: Contact | string, messageId?: string): Promise<MessageResponse> {
-    const id = typeof contact === 'string' ? contact : messageId || ''
+    const id = typeof contact === 'string' ? contact : messageId
     if (id) {
-      return this.#cache.get(id) || (await history.get(this.selfId, id)) as MessageResponse
+      const raw = this.#cache.get(id) || await history.get(this.selfId, id)
+      if (!raw) throw new Error('未找到消息')
+      return raw
     }
 
     if (typeof contact === 'string') throw new Error('获取消息需要提供消息ID')
@@ -365,12 +379,12 @@ export class WechatAdapter extends AdapterBase {
     return raw
   }
 
-  /** 获取历史消息 从本地历史文件读取 startMsgId 为空取最新 count 条 */
+  /** 获取历史消息 startMsgId 为空取最新 count 条 */
   async getHistoryMsg (contact: Contact, startMsgId: string | number, count: number = 1): Promise<Array<MessageResponse>> {
     return history.list(this.selfId, contact.peer, startMsgId ? String(startMsgId) : '', Math.max(1, count || 1))
   }
 
-  /** 获取头像url 支持配置头像 bot用botAvatar 其余用userAvatar */
+  /** 获取头像url bot 用 botAvatar 其余用 userAvatar */
   async getAvatarUrl (userId: string = this.selfId): Promise<string> {
     return userId === this.selfId ? this.#cfg.botAvatar : this.#cfg.userAvatar
   }
@@ -382,11 +396,11 @@ export class WechatAdapter extends AdapterBase {
 
   /** 获取陌生人信息 */
   async getStrangerInfo (targetId: string): Promise<UserInfo> {
-    const contact = await state.getContact(this.selfId, targetId)
-    return { userId: targetId, uid: targetId, nick: contact?.name || '' }
+    const nick = await state.getContact(this.selfId, targetId)
+    return { userId: targetId, uid: targetId, nick }
   }
 
-  /** 获取好友列表 基于已收发消息的联系人缓存 */
+  /** 好友列表 来自联系人缓存 */
   async getFriendList (): Promise<Array<UserInfo>> {
     const contacts = await state.getContacts(this.selfId)
     return contacts.map(contact => ({ userId: contact.userId, uid: contact.userId, nick: contact.name }))
@@ -412,7 +426,7 @@ export class WechatAdapter extends AdapterBase {
     throw new Error(`微信Claw不支持群聊 (${targetId})`)
   }
 
-  /** 发送"正在输入"状态 返回ownerId 供 stopTyping 使用 */
+  /** 发送"正在输入" 返回 ownerId */
   async sendTyping (peerId: string): Promise<string> {
     const ownerId = uuid().slice(0, 8)
     let typing = this.#typing.get(peerId)
@@ -456,7 +470,7 @@ export class WechatAdapter extends AdapterBase {
     return ownerId
   }
 
-  /** 停止"正在输入"状态 传入ownerId时仅移除对应触发源 */
+  /** 停止"正在输入" ownerId 仅移除对应触发源 */
   async stopTyping (peerId: string, ownerId: string | null = null): Promise<void> {
     const typing = this.#typing.get(peerId)
     if (!typing) return

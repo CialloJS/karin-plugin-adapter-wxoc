@@ -2,19 +2,21 @@ import { logger, redis } from 'node-karin'
 
 const hashKey = (botId: string) => `karin:wechat-oc:${botId}`
 
-/**
- * 账号状态存储 (syncBuf / contextToken)
- */
+/** 读取哈希字段 失败仅记录日志 */
+const hget = async (botId: string, field: string): Promise<string> => {
+  try {
+    return (await redis.hGet(hashKey(botId), field)) || ''
+  } catch (error) {
+    logger.error(`[微信Claw] 读取 ${field} 失败: ${(error as Error).message}`)
+    return ''
+  }
+}
+
+/** 账号状态存储 (syncBuf / contextToken) */
 export const state = {
   /** 获取长轮询游标 */
   async getSyncBuf (botId: string): Promise<string> {
-    if (!botId) return ''
-    try {
-      return (await redis.hGet(hashKey(botId), 'syncBuf')) || ''
-    } catch (error) {
-      logger.error(`[微信Claw] 读取 syncBuf 失败: ${(error as Error).message}`)
-      return ''
-    }
+    return botId ? hget(botId, 'syncBuf') : ''
   },
 
   /** 保存长轮询游标 */
@@ -26,12 +28,7 @@ export const state = {
   /** 获取会话上下文 token */
   async getContext (botId: string, userId: string): Promise<string> {
     if (!botId || !userId) return ''
-    try {
-      return (await redis.hGet(hashKey(botId), `context:${userId}`)) || ''
-    } catch (error) {
-      logger.error(`[微信Claw] 读取 contextToken 失败: ${(error as Error).message}`)
-      return ''
-    }
+    return hget(botId, `context:${userId}`)
   },
 
   /** 保存会话上下文 token */
@@ -49,36 +46,24 @@ export const state = {
   /** 记录联系人昵称 */
   async setContact (botId: string, userId: string, name: string): Promise<void> {
     if (!botId || !userId || !name) return
-    await redis.hSet(hashKey(botId), `contact:${userId}`, JSON.stringify({ name, time: Date.now() }))
+    /** shortcut: 旧数据为 JSON 字符串，收到新消息后自动覆盖为新格式 */
+    await redis.hSet(hashKey(botId), `contact:${userId}`, name)
   },
 
-  /** 获取单个联系人 */
-  async getContact (botId: string, userId: string): Promise<{ name: string; time: number } | null> {
-    if (!botId || !userId) return null
-    try {
-      const raw = await redis.hGet(hashKey(botId), `contact:${userId}`)
-      if (!raw) return null
-      const data = JSON.parse(raw)
-      return { name: data.name || '', time: data.time || 0 }
-    } catch {
-      return null
-    }
+  /** 获取单个联系人昵称 */
+  async getContact (botId: string, userId: string): Promise<string> {
+    if (!botId || !userId) return ''
+    return hget(botId, `contact:${userId}`)
   },
 
   /** 获取全部联系人 */
-  async getContacts (botId: string): Promise<Array<{ userId: string; name: string; time: number }>> {
+  async getContacts (botId: string): Promise<Array<{ userId: string; name: string }>> {
     if (!botId) return []
     try {
       const all = await redis.hGetAll(hashKey(botId))
-      const contacts: Array<{ userId: string; name: string; time: number }> = []
-      for (const [key, raw] of Object.entries(all || {})) {
-        if (!key.startsWith('contact:')) continue
-        try {
-          const data = JSON.parse(raw)
-          contacts.push({ userId: key.slice(8), name: data.name || '', time: data.time || 0 })
-        } catch { /* 跳过损坏数据 */ }
-      }
-      return contacts
+      return Object.entries(all || {})
+        .filter(([key]) => key.startsWith('contact:'))
+        .map(([key, name]) => ({ userId: key.slice(8), name }))
     } catch (error) {
       logger.error(`[微信Claw] 读取联系人失败: ${(error as Error).message}`)
       return []

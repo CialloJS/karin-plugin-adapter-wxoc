@@ -1,6 +1,6 @@
 import { logger, segment } from 'node-karin'
 import type { Elements, NodeElement, SendElement } from 'node-karin'
-import { detectMedia } from '@/core/media'
+import { detectExt } from '@/core/media'
 import type { WechatClient } from '@/adapter/client'
 import { msgId } from '@/utils/common'
 import type { Config, IlinkItem, IlinkMedia, ItemWithRef, RefMessage } from '@/types'
@@ -8,15 +8,18 @@ import type { Config, IlinkItem, IlinkMedia, ItemWithRef, RefMessage } from '@/t
 /** base64 数据URL */
 const b64 = (buffer: Buffer) => `base64://${buffer.toString('base64')}`
 
-/** 下载并解密消息条目中的媒体 */
+/** 下载并解密消息条目中的媒体 超过上限抛错 */
 const downloadItemMedia = async (
+  cfg: Config,
   client: WechatClient,
   specific: { media?: IlinkMedia; aeskey?: string } | undefined,
   label: string
 ): Promise<Buffer> => {
   const param = specific?.media?.encrypt_query_param
   if (!param) throw new Error(`媒体下载参数缺失 (${label})`)
-  return client.downloadMedia(param, specific?.aeskey || specific?.media?.aes_key)
+  const buffer = await client.downloadMedia(param, specific?.aeskey || specific?.media?.aes_key)
+  if (buffer.length > Math.max(1, cfg.mediaMaxSizeMb) * 1024 * 1024) throw new Error(`媒体超过大小上限 (${label})`)
+  return buffer
 }
 
 /** 解析单个消息条目为 karin 元素 */
@@ -28,27 +31,27 @@ const parseItem = async (cfg: Config, client: WechatClient, item: ItemWithRef): 
     }
 
     case 2: {
-      const buffer = await downloadItemMedia(client, item.image_item, 'image_item')
-      const name = `image${detectMedia(buffer).ext || '.jpg'}`
+      const buffer = await downloadItemMedia(cfg, client, item.image_item, 'image_item')
+      const name = `image${(await detectExt(buffer)) || '.jpg'}`
       return segment.image(b64(buffer), { name })
     }
 
     case 3: {
       const text = item.voice_item?.text
       if (text) return segment.text(text)
-      const buffer = await downloadItemMedia(client, item.voice_item, 'voice_item')
+      const buffer = await downloadItemMedia(cfg, client, item.voice_item, 'voice_item')
       return segment.record(b64(buffer))
     }
 
     case 4: {
       const name = item.file_item?.file_name || 'file'
       if (!cfg.downloadFile) return segment.text(`[文件: ${name}]`)
-      const buffer = await downloadItemMedia(client, item.file_item, 'file_item')
+      const buffer = await downloadItemMedia(cfg, client, item.file_item, 'file_item')
       return segment.file(b64(buffer), { name })
     }
 
     case 5: {
-      const buffer = await downloadItemMedia(client, item.video_item, 'video_item')
+      const buffer = await downloadItemMedia(cfg, client, item.video_item, 'video_item')
       return segment.video(b64(buffer))
     }
 
@@ -93,45 +96,42 @@ const applyPartial = (elements: Elements[], ref: RefMessage): Elements[] => {
   )
 }
 
-/**
- * 解析 ilink 消息条目为 karin 元素
- * @param lookupRef 引用还原 仅携带 svr_id 时从本地缓存取已收到的消息元素
- * @returns 元素数组与引用消息ID
- */
+/** 解析 ilink 消息条目 lookupRef 用于引用还原 */
 export const parseItems = async (
   cfg: Config,
   client: WechatClient,
   itemList: Array<ItemWithRef> = [],
   lookupRef?: (id: string) => Elements[]
-): Promise<{ elements: Elements[]; quoteId: string }> => {
+): Promise<Elements[]> => {
   const quote = collectRefs(itemList)
   const elements: Elements[] = []
 
-  /** 解析条目并追加有效元素 */
+  /** 解析条目并追加有效元素 单条失败只跳过 避免卡住整个账号 */
   const append = async (items: ItemWithRef[]): Promise<void> => {
     for (const item of items) {
-      const element = await parseItem(cfg, client, item)
-      if (element) elements.push(element)
+      try {
+        const element = await parseItem(cfg, client, item)
+        if (element) elements.push(element)
+      } catch (error) {
+        logger.error(`[微信Claw] 消息条目解析失败: ${(error as Error).message}`)
+      }
     }
   }
 
   if (quote.items.length) {
     elements.push(segment.reply(quote.messageId))
     await append([...quote.items, ...itemList])
-  } else if (lookupRef) {
-    /** 新版客户端引用只携带 svr_id 从本地缓存还原引用内容 */
-    const cached = applyPartial(lookupRef(quote.messageId), itemList[0]?.ref_msg || {})
+  } else {
+    /** 新版引用仅带 svr_id 从本地缓存还原 */
+    const cached = applyPartial(lookupRef ? lookupRef(quote.messageId) : [], itemList[0]?.ref_msg || {})
     if (cached.length) {
       elements.push(segment.reply(quote.messageId))
       elements.push(...cached)
     }
     await append(itemList)
-    return { elements, quoteId: quote.messageId }
-  } else {
-    await append(itemList)
   }
 
-  return { elements, quoteId: quote.items.length ? quote.messageId : '' }
+  return elements
 }
 
 /** 文本条目 */
@@ -164,18 +164,14 @@ export const nodeElements = (node: NodeElement): Elements[] => {
   ) as Elements[]
 }
 
-/**
- * karin 元素转 ilink 消息条目批次
- * 文本合并为一批 多媒体各自一批 保持顺序
- */
+/** karin 元素转 ilink 消息批次 文本合并 多媒体各自一批 */
 export const toBatches = async (
   client: WechatClient,
   peerId: string,
-  elements: Array<SendElement>,
-  nodes: NodeElement[] = []
+  elements: Array<SendElement>
 ): Promise<{ batches: Array<IlinkItem[]>; nodes: NodeElement[] }> => {
   const batches: Array<IlinkItem[]> = []
-  const nodeQueue = [...nodes]
+  const nodeQueue: NodeElement[] = []
   const texts: string[] = []
 
   const flush = () => {
@@ -184,7 +180,7 @@ export const toBatches = async (
     texts.length = 0
   }
 
-  /** 上传媒体并入批 失败仅记录日志不发送占位消息 */
+  /** 上传媒体并入批 失败仅记日志 */
   const pushUpload = async (file: string, name: string | undefined, kind: 'image' | 'video' | 'file', label: string, fallback = ''): Promise<void> => {
     flush()
     try {

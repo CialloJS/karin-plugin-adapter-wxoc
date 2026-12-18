@@ -1,0 +1,42 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+/* HeroUI 动画指南：自定义关键帧通过 @theme 生成 animate-* 工具类 */
+@theme {
+  --animate-page-in: page-in 0.25s ease-out;
+
+  @keyframes page-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+
+@layer components {
+  /* 卡片玻璃质感：半透明表面 + 顶部高光，避免深色主题下大片纯黑 */
+  .card {
+    @apply relative overflow-hidden bg-surface/90 shadow-lg shadow-black/10 backdrop-blur-xl;
+  }
+
+  .card::before {
+    content: '';
+    @apply pointer-events-none absolute inset-x-0 top-0 h-16 bg-linear-to-b from-neutral-500/8 to-transparent dark:from-neutral-400/10;
+  }
+
+  .card::after {
+    content: '';
+    @apply pointer-events-none absolute inset-x-10 top-0 h-px bg-linear-to-r from-transparent via-neutral-400/40 to-transparent dark:via-neutral-500/35;
+  }
+}

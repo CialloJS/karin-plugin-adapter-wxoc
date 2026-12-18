@@ -1,7 +1,7 @@
 import axios from 'node-karin/axios'
 import type { AxiosError, AxiosRequestConfig, AxiosResponse } from 'node-karin/axios'
 
-/** 统一请求 超时原样抛出 其余错误统一转换为带前缀的 Error 并携带 status */
+/** 统一请求 超时原样抛出 其余包装为带 status 的 Error */
 export const http = async (config: AxiosRequestConfig, label: string): Promise<AxiosResponse<unknown>> =>
   axios(config).catch((error: AxiosError) => {
     /** 超时原样抛出 由长轮询识别为正常控制流 */

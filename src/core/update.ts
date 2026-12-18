@@ -15,7 +15,7 @@ export async function checkUpdate (): Promise<string> {
   return `检查更新失败: ${result.error.message}`
 }
 
-/** 执行更新 返回结果文本与是否需要重启 */
+/** 执行更新 返回文本与是否需重启 */
 export async function performUpdate (): Promise<{ text: string, needRestart: boolean }> {
   const check = await checkPkgUpdate(dir.name)
   if (check.status === 'no') return { text: `已是最新版本: ${check.local}`, needRestart: false }
@@ -28,7 +28,7 @@ export async function performUpdate (): Promise<{ text: string, needRestart: boo
   return { text: `更新失败: ${result.data}`, needRestart: false }
 }
 
-/** 按当前配置重建自动更新调度 WebUI 保存后调用 立即生效 */
+/** 重建自动更新调度 WebUI 保存后调用 */
 export function restartAutoUpdate (task: { cron: string, schedule?: { cancel (): boolean } | undefined }): void {
   task.schedule?.cancel()
   task.schedule = undefined
@@ -40,7 +40,7 @@ export function restartAutoUpdate (task: { cron: string, schedule?: { cancel ():
   task.schedule = scheduleJob(updateCron, () => autoCheck())
 }
 
-/** 自动检查并静默更新 更新成功仅打印日志提示重启 不自动重启 */
+/** 静默自动更新 成功仅日志提示重启 */
 export async function autoCheck (): Promise<void> {
   try {
     const result = await checkPkgUpdate(dir.name)

@@ -4,7 +4,7 @@ import { config } from '@/utils/config'
 import { dir } from '@/dir'
 import { sleep } from '@/utils/common'
 
-/** 自动更新定时任务 按配置 cron 检查 Karin 启动时注册 */
+/** 自动更新定时任务 按配置 cron 检查 */
 export const task = karin.task('微信Claw自动更新', config().updateCron, autoCheck, { name: dir.name })
 
 /** #Claw检查更新 */

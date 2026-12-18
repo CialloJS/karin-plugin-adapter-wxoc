@@ -1,6 +1,4 @@
-/**
- * 微信 ilink 协议类型定义
- */
+/** 微信 ilink 协议类型定义 */
 
 /** 媒体加密信息 */
 export interface IlinkMedia {
@@ -13,37 +11,37 @@ export interface IlinkMedia {
 }
 
 /** 文本条目 */
-export interface TextItem {
+interface TextItem {
   type: 1
   text_item: { text: string }
 }
 
 /** 图片条目 */
-export interface ImageItem {
+interface ImageItem {
   type: 2
   image_item: { media: IlinkMedia; mid_size: number }
 }
 
 /** 语音条目 */
-export interface VoiceItem {
+interface VoiceItem {
   type: 3
   voice_item: { media?: IlinkMedia; text?: string }
 }
 
 /** 文件条目 */
-export interface FileItem {
+interface FileItem {
   type: 4
   file_item: { media: IlinkMedia; file_name: string; len: string }
 }
 
 /** 视频条目 */
-export interface VideoItem {
+interface VideoItem {
   type: 5
   video_item: { media: IlinkMedia; video_size: number }
 }
 
 /** 工具调用条目 */
-export interface ToolCallItem {
+interface ToolCallItem {
   type: 11 | 12
   tool_call_start_item?: { tool_name?: string }
   tool_call_result_item?: { tool_name?: string }
@@ -66,7 +64,7 @@ export interface RefMessage {
   message_item?: ItemWithRef
   message_id?: string
   msg_id?: string
-  /** 新版客户端仅携带的服务端消息ID 用于本地缓存还原引用 */
+  /** 新版客户端仅带 svr_id 用于缓存还原引用 */
   svr_id?: string
   client_id?: string
   from_user_id?: string
@@ -96,7 +94,8 @@ export interface QRCodeResponse {
 
 /** 二维码扫码状态 */
 export interface QRCodeStatus {
-  status: 'waiting' | 'confirmed' | 'expired'
+  /** 官方真实取值 长轮询仅在 confirmed/expired 时提前返回 scaned 实际不会下发 */
+  status: 'wait' | 'scaned' | 'confirmed' | 'expired' | 'binded_redirect'
   ilink_user_id?: string
   ilink_bot_id?: string
   bot_token?: string
@@ -110,31 +109,12 @@ export interface SendMessageResponse {
   message_id?: string
 }
 
-/** 消息更新响应 */
-export interface UpdatesResponse {
-  ret?: number
-  msgs?: IlinkMessage[]
-  get_updates_buf?: string
-  /** 服务端建议的下轮长轮询超时 (ms) */
-  longpolling_timeout_ms?: number
-}
-
-/** 正在输入状态 */
-export interface TypingState {
-  ticket: string
-  contextToken: string
-  expire: number
-  timer: NodeJS.Timeout
-  autoStop: NodeJS.Timeout
-  owners: Set<string>
-}
-
 /** 下线回调 */
 export type OfflineCallback = (botId: string, message: string) => Promise<void>
 
 /** 微信Claw账号 */
 export interface Account {
-  /** 账号ID weixin_personal_XXX */
+  /** 账号ID 9位数字 */
   botId: string
   /** 登录凭证 */
   token: string
@@ -148,9 +128,37 @@ export interface Account {
   baseUrl?: string
   /** 是否已禁用 */
   isDisable?: boolean
+  /** Bot 头像地址 留空用全局配置 */
+  botAvatar?: string
+  /** 用户头像地址 留空用全局配置 */
+  userAvatar?: string
+  /** 接收文件是否自动下载 留空用全局配置 */
+  downloadFile?: boolean
+  /** 出站媒体大小上限 (MB) 留空用全局配置 */
+  mediaMaxSizeMb?: number
+  /** 正在输入续期间隔 (ms) 留空用全局配置 */
+  typingKeepalive?: number
+  /** 正在输入 ticket 有效期 (ms) 留空用全局配置 */
+  typingTicketTtl?: number
+  /** 正在输入最长持续时间 (ms) 留空用全局配置 */
+  typingTtl?: number
 }
 
-/** 插件配置 */
+/** 网页扫码登录会话 */
+export interface WebLoginSession {
+  /** 会话ID */
+  id: string
+  /** 二维码图片 data url */
+  image: string
+  /** waiting 等待扫码 scanned 已扫码待确认 done 登录成功 failed 过期或失败 */
+  status: 'waiting' | 'scanned' | 'done' | 'failed'
+  /** 提示文本 */
+  message: string
+  /** 登录成功的账号 */
+  account?: Account
+}
+
+/** 插件配置 通用部分 bot 级配置见 Account */
 export interface Config {
   /** ilink API 地址 */
   baseUrl: string
@@ -164,15 +172,15 @@ export interface Config {
   longPollTimeout: number
   /** 二维码轮询间隔 (ms) */
   qrPollInterval: number
-  /** 出站媒体大小上限 (MB) */
+  /** 出站媒体大小上限 (MB) bot 级配置未设置时的默认值 */
   mediaMaxSizeMb: number
-  /** 接收文件是否自动下载 */
+  /** 接收文件是否自动下载 bot 级配置未设置时的默认值 */
   downloadFile: boolean
-  /** 正在输入续期间隔 (ms) */
+  /** 正在输入续期间隔 (ms) bot 级配置未设置时的默认值 */
   typingKeepalive: number
-  /** 正在输入 ticket 有效期 (ms) */
+  /** 正在输入 ticket 有效期 (ms) bot 级配置未设置时的默认值 */
   typingTicketTtl: number
-  /** 正在输入最长持续时间 (ms) */
+  /** 正在输入最长持续时间 (ms) bot 级配置未设置时的默认值 */
   typingTtl: number
   /** 调试模式 */
   debug: boolean
@@ -180,72 +188,10 @@ export interface Config {
   autoUpdate: boolean
   /** 自动更新 cron 表达式 */
   updateCron: string
-  /** Bot 头像地址 */
+  /** Bot 头像地址 bot 级配置未设置时的默认值 */
   botAvatar: string
-  /** 用户头像地址 */
+  /** 用户头像地址 bot 级配置未设置时的默认值 */
   userAvatar: string
   /** 已登录账号 */
   accounts: Account[]
-}
-
-/** API 客户端选项 */
-export interface ClientOptions {
-  cfg: Config
-  token?: string
-  /** 覆盖 API 地址 扫码登录成功时使用 */
-  baseUrl?: string
-}
-
-/** API 请求选项 */
-export interface RequestOptions {
-  params?: Record<string, string>
-  body?: object
-  token?: boolean
-  timeout?: number
-  headers?: Record<string, string>
-}
-
-/** 媒体上传凭证响应 */
-export interface UploadUrlResponse {
-  upload_param?: string
-  upload_full_url?: string
-}
-
-/** 媒体上传结果 */
-export interface UploadResult {
-  media: IlinkMedia
-  fileSize: number
-  rawSize: number
-  fileName: string
-}
-
-/** 媒体格式信息 */
-export interface FormatInfo {
-  mime: string
-  ext: string
-  kind: 'image' | 'video' | 'audio' | 'file'
-}
-
-/** 媒体格式识别结果 */
-export interface Detected {
-  format: string
-  mime: string
-  ext: string
-  kind: 'image' | 'video' | 'audio' | 'file'
-}
-
-/** 媒体解析选项 */
-export interface ResolveOptions {
-  /** 下载超时 (ms) */
-  timeoutMs?: number
-  /** 大小上限 (bytes) */
-  maxBytes?: number
-  /** 指定文件名 */
-  fileName?: string
-}
-
-/** 媒体解析结果 */
-export interface Resolved extends Detected {
-  buffer: Buffer
-  fileName: string
 }

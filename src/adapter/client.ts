@@ -1,22 +1,55 @@
 import crypto from 'node:crypto'
 import * as aes from '@/core/aes'
+import { call } from '@/core/calls'
 import { resolveMedia } from '@/core/media'
 import { dir } from '@/dir'
 import { uuid } from '@/utils/common'
 import { http } from '@/utils/http'
-import type {
-  ClientOptions,
-  Config,
-  QRCodeResponse,
-  QRCodeStatus,
-  RequestOptions,
-  SendMessageResponse,
-  UpdatesResponse,
-  UploadResult,
-  UploadUrlResponse,
-} from '@/types'
+import type { Config, IlinkMedia, IlinkMessage, QRCodeResponse, QRCodeStatus, SendMessageResponse } from '@/types'
 
-/** iLink API 错误 携带结构化响应信息 */
+/** API 客户端选项 */
+interface ClientOptions {
+  cfg: Config
+  /** 调用记录归属账号 扫码登录等无账号场景不传 */
+  botId?: string
+  token?: string
+  /** 覆盖 API 地址 扫码登录成功时使用 */
+  baseUrl?: string
+}
+
+/** API 请求选项 */
+interface RequestOptions {
+  params?: Record<string, string>
+  body?: object
+  token?: boolean
+  timeout?: number
+  headers?: Record<string, string>
+}
+
+/** 媒体上传凭证响应 */
+interface UploadUrlResponse {
+  upload_param?: string
+  upload_full_url?: string
+}
+
+/** 媒体上传结果 */
+interface UploadResult {
+  media: IlinkMedia
+  fileSize: number
+  rawSize: number
+  fileName: string
+}
+
+/** 消息更新响应 */
+interface UpdatesResponse {
+  ret?: number
+  msgs?: IlinkMessage[]
+  get_updates_buf?: string
+  /** 服务端建议的下轮长轮询超时 (ms) */
+  longpolling_timeout_ms?: number
+}
+
+/** iLink API 错误 */
 export class IlinkError extends Error {
   /** HTTP 状态码 */
   status?: number
@@ -34,89 +67,51 @@ export class IlinkError extends Error {
   }
 }
 
-/** 判断错误是否为登录凭证失效 基于结构化响应字段 */
+/** 是否为登录凭证失效 */
 export const isTokenInvalid = (error: unknown): boolean => {
   const e = error as IlinkError
   return e.status === 401 || e.status === 403 ||
     e.ret === 100 || e.errcode === -14
 }
 
-/** JSON 解析 将 uint64 标识字段加引号避免精度丢失 */
-const parseJson = <T> (text: string): T => {
-  let output = ''
-  let index = 0
-  while (index < text.length) {
-    if (text[index] !== '"') {
-      output += text[index++]
-      continue
-    }
+/** uint64 标识字段 保持原始字符串避免精度丢失 */
+const BIGINT_KEYS = new Set(['message_id', 'msg_id', 'svr_id'])
 
-    const stringStart = index
-    index++
-    let escaped = false
-    while (index < text.length) {
-      const char = text[index++]
-      if (escaped) escaped = false
-      else if (char === '\\') escaped = true
-      else if (char === '"') break
-    }
-    const stringToken = text.slice(stringStart, index)
-    output += stringToken
+/** 解析 JSON uint64 标识字段保持字符串 Node 22+ context.source */
+const parseJson = <T> (text: string): T => JSON.parse(text, (key: string, value: unknown, context?: { source?: string }) =>
+  typeof value === 'number' && BIGINT_KEYS.has(key) ? (context?.source ?? String(value)) : value) as T
 
-    let cursor = index
-    while (/\s/.test(text[cursor] ?? '')) cursor++
-    if (text[cursor] !== ':') continue
-    let key: unknown
-    try {
-      key = JSON.parse(stringToken)
-    } catch {
-      continue
-    }
-    if (typeof key !== 'string' || (key !== 'message_id' && key !== 'msg_id' && key !== 'svr_id')) continue
-
-    output += text.slice(index, cursor + 1)
-    cursor++
-    while (/\s/.test(text[cursor] ?? '')) output += text[cursor++]
-
-    const numberStart = cursor
-    if (text[cursor] === '-') cursor++
-    while (/\d/.test(text[cursor] ?? '')) cursor++
-    if (cursor > numberStart && !(cursor === numberStart + 1 && text[numberStart] === '-')) {
-      output += `"${text.slice(numberStart, cursor)}"`
-      index = cursor
-    } else {
-      index = numberStart
-    }
-  }
-  return JSON.parse(output) as T
+/** 截断长文本 避免调用记录过大 */
+const clip = (value: unknown, max = 600): string => {
+  const text = typeof value === 'string' ? value : JSON.stringify(value ?? null)
+  return text.length > max ? `${text.slice(0, max)}…` : text
 }
+
+/** AES 密钥 hex 字符串 */
+const HEX_KEY = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/
 
 /** 解析媒体 AES 密钥 支持 hex 与 base64 */
 export const decodeAesKey = (aesKey?: string): Buffer | null => {
   const trimmed = String(aesKey || '').trim()
   if (!trimmed) return null
-  if (/^([0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/.test(trimmed)) {
-    return Buffer.from(trimmed, 'hex')
-  }
-  try {
-    const decoded = Buffer.from(trimmed, 'base64')
-    const text = decoded.toString('utf8').trim()
-    if (/^([0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/.test(text)) {
-      return Buffer.from(text, 'hex')
-    }
-    if ([16, 24, 32].includes(decoded.length)) return decoded
-  } catch { /* 忽略解码失败 */ }
-  return null
+  if (HEX_KEY.test(trimmed)) return Buffer.from(trimmed, 'hex')
+
+  const decoded = Buffer.from(trimmed, 'base64')
+  const text = decoded.toString('utf8').trim()
+  if (HEX_KEY.test(text)) return Buffer.from(text, 'hex')
+  return [16, 24, 32].includes(decoded.length) ? decoded : null
 }
 
 /** 微信 ilink API 客户端 */
 export class WechatClient {
   private readonly cfg: Config
+  private readonly botId: string
   private readonly token: string
   private readonly baseUrl: string
 
   constructor (options: ClientOptions) {
     this.cfg = options.cfg
+    this.botId = options.botId || ''
     this.token = options.token || ''
     this.baseUrl = options.baseUrl || options.cfg.baseUrl
   }
@@ -141,28 +136,43 @@ export class WechatClient {
     }
   }
 
-  /** 发送 API 请求 处理 iLink 应用层错误 */
+  /** 发送请求 处理 iLink 应用层错误 */
   private async request<T> (method: string, endpoint: string, options: RequestOptions = {}): Promise<T> {
-    const response = await http({
-      url: `${this.baseUrl}/${endpoint.replace(/^\//, '')}`,
-      method,
-      params: options.params,
-      headers: { ...this.headers(options.token ?? false), ...options.headers },
-      data: options.body ? JSON.stringify(options.body) : undefined,
-      timeout: options.timeout ?? this.cfg.apiTimeout,
-      transformResponse: [(data: string) => data],
-    }, 'iLink API 请求失败')
+    const time = Date.now()
+    const request = clip({ params: options.params, body: options.body })
+    try {
+      const response = await http({
+        url: `${this.baseUrl}/${endpoint}`,
+        method,
+        params: options.params,
+        headers: { ...this.headers(options.token ?? false), ...options.headers },
+        data: options.body ? JSON.stringify(options.body) : undefined,
+        timeout: options.timeout ?? this.cfg.apiTimeout,
+        transformResponse: [(data: string) => data],
+      }, 'iLink API 请求失败')
 
-    const text = String(response.data)
-    const json = text ? parseJson<Record<string, unknown>>(text) : {}
-    const base = (json.base_info || json.base_response || {}) as { ret?: number, errcode?: number, errmsg?: string }
-    const ret = Number(json.ret ?? base.ret ?? 0)
-    const errcode = Number(json.errcode ?? base.errcode ?? 0)
-    if (ret !== 0 || errcode !== 0) {
-      throw new IlinkError(`iLink API 错误: ret=${ret}, errcode=${errcode}, errmsg=${json.errmsg || base.errmsg || 'none'}`, response.status, ret, errcode)
+      const text = String(response.data)
+      const json = text ? parseJson<Record<string, unknown>>(text) : {}
+      const base = (json.base_info || json.base_response || {}) as { ret?: number, errcode?: number, errmsg?: string }
+      const ret = Number(json.ret ?? base.ret ?? 0)
+      const errcode = Number(json.errcode ?? base.errcode ?? 0)
+      const record = { time, method, path: endpoint, status: response.status, duration: Date.now() - time, request, response: clip(text) }
+      if (ret !== 0 || errcode !== 0) {
+        const message = `iLink API 错误: ret=${ret}, errcode=${errcode}, errmsg=${json.errmsg || base.errmsg || 'none'}`
+        call(this.botId, { ...record, error: message })
+        throw new IlinkError(message, response.status, ret, errcode)
+      }
+      call(this.botId, record)
+
+      return json as T
+    } catch (error) {
+      /** 长轮询超时是正常控制流 不记 */
+      const timeout = ['ECONNABORTED', 'ETIMEDOUT'].includes((error as { code?: string }).code || '')
+      if (!(error instanceof IlinkError) && !(timeout && endpoint === 'ilink/bot/getupdates')) {
+        call(this.botId, { time, method, path: endpoint, status: (error as { status?: number }).status ?? 0, duration: Date.now() - time, request, error: (error as Error).message })
+      }
+      throw error
     }
-
-    return json as T
   }
 
   /** 获取登录二维码 */
@@ -181,7 +191,7 @@ export class WechatClient {
     })
   }
 
-  /** 长轮询获取消息更新 timeout 可覆盖默认长轮询时长 */
+  /** 长轮询获取消息 timeout 覆盖默认时长 */
   async getUpdates (syncBuf = '', timeout?: number): Promise<UpdatesResponse> {
     try {
       return await this.request('POST', 'ilink/bot/getupdates', {
@@ -269,13 +279,7 @@ export class WechatClient {
     return key ? aes.decrypt(encrypted, key) : encrypted
   }
 
-  /**
-   * 上传媒体文件
-   * @param file base64://、http(s)://、本地路径、Buffer
-   * @param toUserId 目标用户
-   * @param kind 媒体类型 image/video/file
-   * @param fileName 指定文件名
-   */
+  /** 上传媒体文件 file 支持 base64://、http(s)://、本地路径、Buffer */
   async uploadMedia (
     file: string | Buffer,
     toUserId: string,
