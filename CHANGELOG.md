@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/CialloJS/karin-plugin-adapter-wxoc/compare/karin-plugin-adapter-wxoc-v1.1.0...karin-plugin-adapter-wxoc-v1.2.0) (2026-12-18)
+
+
+### ✨ 新功能
+
+* 重构微信Claw适配器为WebUI管理模式 ([47a6bc9](https://github.com/CialloJS/karin-plugin-adapter-wxoc/commit/47a6bc935e31b99bcf14f157b4b29c75e241039c))
+
+
+### 🎡 持续集成
+
+* 修复构建流程未安装 web 面板依赖 ([22d588e](https://github.com/CialloJS/karin-plugin-adapter-wxoc/commit/22d588e446161f8390cf42112184018b99a411d8))
+
 ## [1.1.0](https://github.com/CialloJS/karin-plugin-adapter-wxoc/compare/karin-plugin-adapter-wxoc-v1.0.4...karin-plugin-adapter-wxoc-v1.1.0) (2026-11-02)
 
 
