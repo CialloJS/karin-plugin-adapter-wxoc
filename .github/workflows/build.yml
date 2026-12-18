@@ -164,6 +164,10 @@ jobs:
       - name: 📦 安装依赖
         run: pnpm install --no-frozen-lockfile
 
+      # web 是独立包，不在 pnpm workspace 内，需单独安装
+      - name: 📦 安装 Web 面板依赖
+        run: pnpm --dir web install --ignore-workspace --no-frozen-lockfile
+
       - name: 🔨 执行完整项目构建
         run: |
           echo "开始构建..."
