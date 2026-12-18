@@ -9,23 +9,19 @@ const pluginDir = fileURLToPath(new URL("../", import.meta.url));
 const pluginName = path.basename(pluginDir);
 /** package.json */
 const pkg = requireFileSync(path.join(pluginDir, "package.json"));
-/**
-* 插件目录信息
-*/
+/** 插件目录信息 */
 const dir = {
-	/** 根目录绝对路径 */
-	pluginDir,
-	/** 插件目录名称 */
-	pluginName,
-	/** package.json */
-	pkg,
-	/** 插件版本 package.json 的 version */
+	/** 插件版本 */
 	get version() {
 		return pkg.version;
 	},
-	/** 插件名称 package.json 的 name */
+	/** 插件名称 */
 	get name() {
 		return pkg.name;
+	},
+	/** 插件资源目录 */
+	get resourceDir() {
+		return path.join(pluginDir, "resources");
 	},
 	/** 插件默认配置目录 */
 	get defConfigDir() {
@@ -35,13 +31,9 @@ const dir = {
 	get karinPath() {
 		return path.join(karinPathBase, pluginName);
 	},
-	/** 插件配置目录 `@karinjs/karin-plugin-xxx/config` */
+	/** 插件配置目录 */
 	get ConfigDir() {
 		return path.join(this.karinPath, "config");
-	},
-	/** 插件资源目录 `@karinjs/karin-plugin-xxx/resources` */
-	get defResourcesDir() {
-		return path.join(this.karinPath, "resources");
 	}
 };
 

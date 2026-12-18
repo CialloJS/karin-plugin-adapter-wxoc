@@ -1,11 +1,12 @@
 import { dir } from "./dir.js";
-import { a as uuid, i as sleep, n as saveConfig, r as msgId, t as config } from "./config-YI0H73zc.js";
+import { a as sleep, i as msgId, n as config, o as uuid, r as saveConfig, t as botConfig } from "./config-APaOqPe-.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AdapterBase, contactFriend, createBotOfflineNotice, createFriendMessage, db, logger, redis, registerBot, segment, senderFriend, unregisterBot, watch } from "node-karin";
 import QRCode from "qrcode";
 import crypto, { createHash } from "node:crypto";
 import fs, { mkdir, writeFile } from "node:fs/promises";
+import { fileTypeFromBuffer } from "file-type";
 import axios from "node-karin/axios";
 
 // src/core/aes.ts
@@ -40,8 +41,37 @@ const decrypt = (data, key) => {
 	return unpad(Buffer.concat([decipher.update(data), decipher.final()]));
 };
 
+// src/core/calls.ts
+/** 每个账号保留条数 */
+const MAX = 200;
+const dbKey$1 = (botId) => `wxoc:calls:${botId}`;
+/** 写队列 串行化读改写 避免并发覆盖 */
+let tail$1 = Promise.resolve();
+/** 记录一次接口调用 新的在前 超出上限裁剪最旧 */
+const call = (botId, item) => {
+	if (!botId) return;
+	const run = async () => {
+		const list = await db.get(dbKey$1(botId)) || [];
+		list.unshift(item);
+		if (list.length > MAX) list.splice(MAX);
+		await db.set(dbKey$1(botId), list);
+	};
+	const next = tail$1.then(run);
+	tail$1 = next.catch(() => {});
+};
+/** 读取账号最近调用 */
+const calls = async (botId) => {
+	if (!botId) return [];
+	return await db.get(dbKey$1(botId)) || [];
+};
+/** 删除账号调用记录 */
+const clearCalls = async (botId) => {
+	if (!botId) return;
+	await db.del(dbKey$1(botId));
+};
+
 // src/utils/http.ts
-/** 统一请求 超时原样抛出 其余错误统一转换为带前缀的 Error 并携带 status */
+/** 统一请求 超时原样抛出 其余包装为带 status 的 Error */
 const http = async (config, label) => axios(config).catch((error) => {
 	/** 超时原样抛出 由长轮询识别为正常控制流 */
 	if (["ECONNABORTED", "ETIMEDOUT"].includes(error.code || "")) throw error;
@@ -52,197 +82,82 @@ const http = async (config, label) => axios(config).catch((error) => {
 });
 
 // src/core/media.ts
-/** 常见媒体格式 */
-const FORMATS = {
-	jpg: {
-		mime: "image/jpeg",
-		ext: ".jpg",
-		kind: "image"
-	},
-	png: {
-		mime: "image/png",
-		ext: ".png",
-		kind: "image"
-	},
-	gif: {
-		mime: "image/gif",
-		ext: ".gif",
-		kind: "image"
-	},
-	webp: {
-		mime: "image/webp",
-		ext: ".webp",
-		kind: "image"
-	},
-	bmp: {
-		mime: "image/bmp",
-		ext: ".bmp",
-		kind: "image"
-	},
-	mp4: {
-		mime: "video/mp4",
-		ext: ".mp4",
-		kind: "video"
-	},
-	avi: {
-		mime: "video/x-msvideo",
-		ext: ".avi",
-		kind: "video"
-	},
-	mkv: {
-		mime: "video/x-matroska",
-		ext: ".mkv",
-		kind: "video"
-	},
-	webm: {
-		mime: "video/webm",
-		ext: ".webm",
-		kind: "video"
-	},
-	wav: {
-		mime: "audio/wav",
-		ext: ".wav",
-		kind: "audio"
-	},
-	mp3: {
-		mime: "audio/mpeg",
-		ext: ".mp3",
-		kind: "audio"
-	},
-	ogg: {
-		mime: "audio/ogg",
-		ext: ".ogg",
-		kind: "audio"
-	},
-	flac: {
-		mime: "audio/flac",
-		ext: ".flac",
-		kind: "audio"
-	},
-	amr: {
-		mime: "audio/amr",
-		ext: ".amr",
-		kind: "audio"
-	},
-	silk: {
-		mime: "audio/silk",
-		ext: ".silk",
-		kind: "audio"
-	},
-	aac: {
-		mime: "audio/aac",
-		ext: ".aac",
-		kind: "audio"
-	},
-	m4a: {
-		mime: "audio/mp4",
-		ext: ".m4a",
-		kind: "audio"
-	}
-};
-/** 别名后缀映射 */
-const EXT_ALIAS = new Map(Object.entries(FORMATS).map(([format, info]) => [info.ext, format]));
-EXT_ALIAS.set(".jpeg", "jpg").set(".jpe", "jpg").set(".m4v", "mp4").set(".mov", "mp4");
-const magic = (buffer, hex, offset = 0) => buffer.length >= offset + hex.length / 2 && buffer.subarray(offset, offset + hex.length / 2).equals(Buffer.from(hex, "hex"));
-const ascii = (buffer, text, offset = 0) => buffer.length >= offset + text.length && buffer.subarray(offset, offset + text.length).equals(Buffer.from(text));
-/** 通过文件头识别格式 */
-const detectByContent = (buffer) => {
-	if (magic(buffer, "ffd8ff")) return "jpg";
-	if (magic(buffer, "89504e470d0a1a0a")) return "png";
-	if (ascii(buffer, "GIF87a") || ascii(buffer, "GIF89a")) return "gif";
-	if (ascii(buffer, "RIFF") && ascii(buffer, "WEBP", 8)) return "webp";
-	if (ascii(buffer, "BM")) return "bmp";
-	if (ascii(buffer, "RIFF") && ascii(buffer, "WAVE", 8)) return "wav";
-	if (ascii(buffer, "RIFF") && ascii(buffer, "AVI ", 8)) return "avi";
-	if (ascii(buffer, "ftyp", 4)) return "mp4";
-	if (magic(buffer, "1a45dfa3")) return "mkv";
-	if (ascii(buffer, "ID3") || buffer[0] === 255 && (buffer[1] & 224) === 224) return "mp3";
-	if (ascii(buffer, "OggS")) return "ogg";
-	if (ascii(buffer, "fLaC")) return "flac";
-	if (ascii(buffer, "#!AMR")) return "amr";
-	if (ascii(buffer, "#!SILK_V3")) return "silk";
-	if (buffer[0] === 255 && (buffer[1] & 246) === 240) return "aac";
-	return "";
-};
-const formatByName = (fileName) => EXT_ALIAS.get(path.extname(fileName || "").toLowerCase()) || "";
-const formatByMime = (mime) => {
-	const normalized = String(mime || "").split(";", 1)[0].trim().toLowerCase();
-	return Object.entries(FORMATS).find(([, info]) => info.mime === normalized)?.[0] || "";
-};
+/** 去除路径 保留文件名 */
 const safeName = (name, fallback = "file") => path.basename(String(name || "").replaceAll("\\", "/")).trim() || fallback;
-/** 识别媒体格式 优先文件头 其次声明 mime/文件名 */
-const detectMedia = (buffer, fileName = "", mimeType = "") => {
-	const format = detectByContent(buffer) || formatByMime(mimeType) || formatByName(fileName);
-	const info = FORMATS[format];
-	return {
-		format,
-		mime: info?.mime || mimeType.split(";", 1)[0].trim() || "application/octet-stream",
-		ext: info?.ext || path.extname(fileName || "").toLowerCase(),
-		kind: info?.kind || "file"
-	};
+/** 识别扩展名 优先文件头 其次文件名 */
+const detectExt = async (buffer, fileName = "") => {
+	const type = await fileTypeFromBuffer(buffer);
+	return type ? `.${type.ext}` : path.extname(fileName).toLowerCase();
 };
-/** 日志脱敏 移除 base64/密钥等敏感内容 */
-const sanitizeLog = (value) => String(value).replace(/data:[^,\s]+,[A-Za-z0-9+/_=-]+/gi, (match) => `data:...,length=${match.length}`).replace(/base64:\/\/[A-Za-z0-9+/_=-]+/gi, (match) => `base64://...,length=${match.length - 9}`).replace(/\b(encrypt_query_param|upload_param|aes_key|authorization|token)=([^&\s"',}]+)/gi, "$1=...");
+/** 解码 base64 并校验大小 Buffer 自动忽略空白与缺失的填充 */
 const decodeBase64 = (payload, maxBytes) => {
-	const compact = payload.replace(/\s+/g, "");
-	const padded = compact + "=".repeat((4 - compact.replace(/=+$/, "").length % 4) % 4);
-	const buffer = Buffer.from(padded, "base64");
+	const buffer = Buffer.from(payload, "base64");
 	if (buffer.length > maxBytes) throw new Error(`媒体大小超出限制 (${maxBytes})`);
 	return buffer;
 };
+/** 解析 base64 data URI */
+const parseDataUri = (uri, maxBytes) => {
+	const comma = uri.indexOf(",");
+	if (comma < 0) throw new Error("无效的 data URI");
+	if (!uri.slice(5, comma).split(";").some((flag) => flag.toLowerCase() === "base64")) throw new Error("仅支持 base64 data URI");
+	return decodeBase64(uri.slice(comma + 1), maxBytes);
+};
+/** 从 URL 路径提取文件名 */
 const nameFromUrl = (url) => {
-	const dispositionName = url.pathname.split("/").pop();
+	const name = url.pathname.split("/").pop() || "";
 	try {
-		return safeName(decodeURIComponent(dispositionName || ""));
+		return safeName(decodeURIComponent(name));
 	} catch {
-		return safeName(dispositionName || "");
+		return safeName(name);
 	}
 };
-/**
-* 解析媒体引用
-* 支持 Buffer、base64://、data:、http(s)://、file://、本地路径、裸 base64
-*/
+/** 解析 URL 非 URL 返回 null */
+const parseUrl = (value) => {
+	try {
+		return new URL(value);
+	} catch {
+		return null;
+	}
+};
+/** 下载远程媒体 */
+const fetchMedia = async (url, timeoutMs, maxBytes) => {
+	const response = await http({
+		url: url.href,
+		method: "get",
+		timeout: Math.max(timeoutMs, 1),
+		responseType: "arraybuffer"
+	}, "下载媒体失败");
+	const buffer = Buffer.from(response.data);
+	if (buffer.length > maxBytes) throw new Error(`媒体大小超出限制 (${maxBytes})`);
+	return buffer;
+};
+/** 读取本地文件 */
+const readLocalFile = async (filePath, maxBytes) => {
+	const stat = await fs.stat(filePath);
+	if (!stat.isFile()) throw new Error("路径不是文件");
+	if (stat.size > maxBytes) throw new Error(`媒体大小超出限制 (${maxBytes})`);
+	return await fs.readFile(filePath);
+};
+/** 解析媒体引用 支持 Buffer/base64/data:/http(s)/file/本地路径/裸 base64 */
 const resolveMedia = async (mediaRef, options = {}) => {
 	const { timeoutMs = 15e3, maxBytes = 100 * 1024 * 1024, fileName: suppliedName = "" } = options;
 	let fileName = safeName(suppliedName);
-	let mimeType = "";
 	let buffer;
 	if (Buffer.isBuffer(mediaRef)) {
 		buffer = mediaRef;
-	} else if (/^base64:\/\//i.test(mediaRef)) {
+	} else if (mediaRef.toLowerCase().startsWith("base64://")) {
 		buffer = decodeBase64(mediaRef.slice(9), maxBytes);
-	} else if (/^data:/i.test(mediaRef)) {
-		const comma = mediaRef.indexOf(",");
-		if (comma < 0) throw new Error("无效的 data URI");
-		const header = mediaRef.slice(5, comma).split(";");
-		if (!header.slice(1).some((part) => part.toLowerCase() === "base64")) throw new Error("仅支持 base64 data URI");
-		mimeType = header[0] || "";
-		buffer = decodeBase64(mediaRef.slice(comma + 1), maxBytes);
+	} else if (mediaRef.toLowerCase().startsWith("data:")) {
+		buffer = parseDataUri(mediaRef, maxBytes);
 	} else {
-		let url = null;
-		try {
-			url = new URL(mediaRef);
-		} catch {
-			url = null;
-		}
-		if (url && /^https?:$/.test(url.protocol)) {
-			const response = await http({
-				url: url.href,
-				method: "get",
-				timeout: Math.max(timeoutMs, 1),
-				responseType: "arraybuffer"
-			}, "下载媒体失败");
-			buffer = Buffer.from(response.data);
-			if (buffer.length > maxBytes) throw new Error(`媒体大小超出限制 (${maxBytes})`);
-			mimeType = String(response.headers?.["content-type"] || "");
+		const url = parseUrl(mediaRef);
+		if (url && (url.protocol === "http:" || url.protocol === "https:")) {
+			buffer = await fetchMedia(url, timeoutMs, maxBytes);
 			if (!suppliedName) fileName = nameFromUrl(url);
 		} else {
 			const filePath = url && url.protocol === "file:" ? fileURLToPath(url) : mediaRef;
 			try {
-				const stat = await fs.stat(filePath);
-				if (!stat.isFile()) throw new Error("路径不是文件");
-				if (stat.size > maxBytes) throw new Error(`媒体大小超出限制 (${maxBytes})`);
-				buffer = await fs.readFile(filePath);
+				buffer = await readLocalFile(filePath, maxBytes);
 				if (!suppliedName) fileName = safeName(filePath);
 			} catch (error) {
 				if (error.code !== "ENOENT") throw error;
@@ -250,22 +165,18 @@ const resolveMedia = async (mediaRef, options = {}) => {
 			}
 		}
 	}
-	const detected = detectMedia(buffer, fileName, mimeType);
-	if (detected.ext) {
-		const current = formatByName(fileName);
-		if (!current || current !== detected.format) {
-			fileName = `${path.parse(fileName).name || "file"}${detected.ext}`;
-		}
+	const ext = await detectExt(buffer, fileName);
+	if (ext && path.extname(fileName).toLowerCase() !== ext) {
+		fileName = `${path.parse(fileName).name || "file"}${ext}`;
 	}
 	return {
 		buffer,
-		fileName,
-		...detected
+		fileName
 	};
 };
 
 // src/adapter/client.ts
-/** iLink API 错误 携带结构化响应信息 */
+/** iLink API 错误 */
 var IlinkError = class extends Error {
 	/** HTTP 状态码 */
 	status;
@@ -281,84 +192,49 @@ var IlinkError = class extends Error {
 		this.errcode = errcode;
 	}
 };
-/** 判断错误是否为登录凭证失效 基于结构化响应字段 */
+/** 是否为登录凭证失效 */
 const isTokenInvalid = (error) => {
 	const e = error;
 	return e.status === 401 || e.status === 403 || e.ret === 100 || e.errcode === -14;
 };
-/** JSON 解析 将 uint64 标识字段加引号避免精度丢失 */
-const parseJson = (text) => {
-	let output = "";
-	let index = 0;
-	while (index < text.length) {
-		if (text[index] !== "\"") {
-			output += text[index++];
-			continue;
-		}
-		const stringStart = index;
-		index++;
-		let escaped = false;
-		while (index < text.length) {
-			const char = text[index++];
-			if (escaped) escaped = false;
-			else if (char === "\\") escaped = true;
-			else if (char === "\"") break;
-		}
-		const stringToken = text.slice(stringStart, index);
-		output += stringToken;
-		let cursor = index;
-		while (/\s/.test(text[cursor] ?? "")) cursor++;
-		if (text[cursor] !== ":") continue;
-		let key;
-		try {
-			key = JSON.parse(stringToken);
-		} catch {
-			continue;
-		}
-		if (typeof key !== "string" || key !== "message_id" && key !== "msg_id" && key !== "svr_id") continue;
-		output += text.slice(index, cursor + 1);
-		cursor++;
-		while (/\s/.test(text[cursor] ?? "")) output += text[cursor++];
-		const numberStart = cursor;
-		if (text[cursor] === "-") cursor++;
-		while (/\d/.test(text[cursor] ?? "")) cursor++;
-		if (cursor > numberStart && !(cursor === numberStart + 1 && text[numberStart] === "-")) {
-			output += `"${text.slice(numberStart, cursor)}"`;
-			index = cursor;
-		} else {
-			index = numberStart;
-		}
-	}
-	return JSON.parse(output);
+/** uint64 标识字段 保持原始字符串避免精度丢失 */
+const BIGINT_KEYS = new Set([
+	"message_id",
+	"msg_id",
+	"svr_id"
+]);
+/** 解析 JSON uint64 标识字段保持字符串 Node 22+ context.source */
+const parseJson = (text) => JSON.parse(text, (key, value, context) => typeof value === "number" && BIGINT_KEYS.has(key) ? context?.source ?? String(value) : value);
+/** 截断长文本 避免调用记录过大 */
+const clip = (value, max = 600) => {
+	const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
+	return text.length > max ? `${text.slice(0, max)}…` : text;
 };
+/** AES 密钥 hex 字符串 */
+const HEX_KEY = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/;
 /** 解析媒体 AES 密钥 支持 hex 与 base64 */
 const decodeAesKey = (aesKey) => {
 	const trimmed = String(aesKey || "").trim();
 	if (!trimmed) return null;
-	if (/^([0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/.test(trimmed)) {
-		return Buffer.from(trimmed, "hex");
-	}
-	try {
-		const decoded = Buffer.from(trimmed, "base64");
-		const text = decoded.toString("utf8").trim();
-		if (/^([0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/.test(text)) {
-			return Buffer.from(text, "hex");
-		}
-		if ([
-			16,
-			24,
-			32
-		].includes(decoded.length)) return decoded;
-	} catch {}
-	return null;
+	if (HEX_KEY.test(trimmed)) return Buffer.from(trimmed, "hex");
+	const decoded = Buffer.from(trimmed, "base64");
+	const text = decoded.toString("utf8").trim();
+	if (HEX_KEY.test(text)) return Buffer.from(text, "hex");
+	return [
+		16,
+		24,
+		32
+	].includes(decoded.length) ? decoded : null;
 };
 /** 微信 ilink API 客户端 */
 var WechatClient = class {
 	cfg;
+	botId;
 	token;
 	baseUrl;
 	constructor(options) {
 		this.cfg = options.cfg;
+		this.botId = options.botId || "";
 		this.token = options.token || "";
 		this.baseUrl = options.baseUrl || options.cfg.baseUrl;
 	}
@@ -380,29 +256,66 @@ var WechatClient = class {
 			bot_agent: `${dir.name}/${dir.version}`
 		};
 	}
-	/** 发送 API 请求 处理 iLink 应用层错误 */
+	/** 发送请求 处理 iLink 应用层错误 */
 	async request(method, endpoint, options = {}) {
-		const response = await http({
-			url: `${this.baseUrl}/${endpoint.replace(/^\//, "")}`,
-			method,
+		const time = Date.now();
+		const request = clip({
 			params: options.params,
-			headers: {
-				...this.headers(options.token ?? false),
-				...options.headers
-			},
-			data: options.body ? JSON.stringify(options.body) : undefined,
-			timeout: options.timeout ?? this.cfg.apiTimeout,
-			transformResponse: [(data) => data]
-		}, "iLink API 请求失败");
-		const text = String(response.data);
-		const json = text ? parseJson(text) : {};
-		const base = json.base_info || json.base_response || {};
-		const ret = Number(json.ret ?? base.ret ?? 0);
-		const errcode = Number(json.errcode ?? base.errcode ?? 0);
-		if (ret !== 0 || errcode !== 0) {
-			throw new IlinkError(`iLink API 错误: ret=${ret}, errcode=${errcode}, errmsg=${json.errmsg || base.errmsg || "none"}`, response.status, ret, errcode);
+			body: options.body
+		});
+		try {
+			const response = await http({
+				url: `${this.baseUrl}/${endpoint}`,
+				method,
+				params: options.params,
+				headers: {
+					...this.headers(options.token ?? false),
+					...options.headers
+				},
+				data: options.body ? JSON.stringify(options.body) : undefined,
+				timeout: options.timeout ?? this.cfg.apiTimeout,
+				transformResponse: [(data) => data]
+			}, "iLink API 请求失败");
+			const text = String(response.data);
+			const json = text ? parseJson(text) : {};
+			const base = json.base_info || json.base_response || {};
+			const ret = Number(json.ret ?? base.ret ?? 0);
+			const errcode = Number(json.errcode ?? base.errcode ?? 0);
+			const record = {
+				time,
+				method,
+				path: endpoint,
+				status: response.status,
+				duration: Date.now() - time,
+				request,
+				response: clip(text)
+			};
+			if (ret !== 0 || errcode !== 0) {
+				const message = `iLink API 错误: ret=${ret}, errcode=${errcode}, errmsg=${json.errmsg || base.errmsg || "none"}`;
+				call(this.botId, {
+					...record,
+					error: message
+				});
+				throw new IlinkError(message, response.status, ret, errcode);
+			}
+			call(this.botId, record);
+			return json;
+		} catch (error) {
+			/** 长轮询超时是正常控制流 不记 */
+			const timeout = ["ECONNABORTED", "ETIMEDOUT"].includes(error.code || "");
+			if (!(error instanceof IlinkError) && !(timeout && endpoint === "ilink/bot/getupdates")) {
+				call(this.botId, {
+					time,
+					method,
+					path: endpoint,
+					status: error.status ?? 0,
+					duration: Date.now() - time,
+					request,
+					error: error.message
+				});
+			}
+			throw error;
 		}
-		return json;
 	}
 	/** 获取登录二维码 */
 	getQRCode() {
@@ -418,7 +331,7 @@ var WechatClient = class {
 			timeout: this.cfg.apiTimeout
 		});
 	}
-	/** 长轮询获取消息更新 timeout 可覆盖默认长轮询时长 */
+	/** 长轮询获取消息 timeout 覆盖默认时长 */
 	async getUpdates(syncBuf = "", timeout) {
 		try {
 			return await this.request("POST", "ilink/bot/getupdates", {
@@ -499,13 +412,7 @@ var WechatClient = class {
 		const key = decodeAesKey(aesKey);
 		return key ? decrypt(encrypted, key) : encrypted;
 	}
-	/**
-	* 上传媒体文件
-	* @param file base64://、http(s)://、本地路径、Buffer
-	* @param toUserId 目标用户
-	* @param kind 媒体类型 image/video/file
-	* @param fileName 指定文件名
-	*/
+	/** 上传媒体文件 file 支持 base64://、http(s)://、本地路径、Buffer */
 	async uploadMedia(file, toUserId, kind, fileName = "") {
 		const resolved = await resolveMedia(file, {
 			timeoutMs: this.cfg.apiTimeout,
@@ -568,11 +475,13 @@ var WechatClient = class {
 // src/adapter/convert.ts
 /** base64 数据URL */
 const b64 = (buffer) => `base64://${buffer.toString("base64")}`;
-/** 下载并解密消息条目中的媒体 */
-const downloadItemMedia = async (client, specific, label) => {
+/** 下载并解密消息条目中的媒体 超过上限抛错 */
+const downloadItemMedia = async (cfg, client, specific, label) => {
 	const param = specific?.media?.encrypt_query_param;
 	if (!param) throw new Error(`媒体下载参数缺失 (${label})`);
-	return client.downloadMedia(param, specific?.aeskey || specific?.media?.aes_key);
+	const buffer = await client.downloadMedia(param, specific?.aeskey || specific?.media?.aes_key);
+	if (buffer.length > Math.max(1, cfg.mediaMaxSizeMb) * 1024 * 1024) throw new Error(`媒体超过大小上限 (${label})`);
+	return buffer;
 };
 /** 解析单个消息条目为 karin 元素 */
 const parseItem = async (cfg, client, item) => {
@@ -582,24 +491,24 @@ const parseItem = async (cfg, client, item) => {
 			return text ? segment.text(text) : null;
 		}
 		case 2: {
-			const buffer = await downloadItemMedia(client, item.image_item, "image_item");
-			const name = `image${detectMedia(buffer).ext || ".jpg"}`;
+			const buffer = await downloadItemMedia(cfg, client, item.image_item, "image_item");
+			const name = `image${await detectExt(buffer) || ".jpg"}`;
 			return segment.image(b64(buffer), { name });
 		}
 		case 3: {
 			const text = item.voice_item?.text;
 			if (text) return segment.text(text);
-			const buffer = await downloadItemMedia(client, item.voice_item, "voice_item");
+			const buffer = await downloadItemMedia(cfg, client, item.voice_item, "voice_item");
 			return segment.record(b64(buffer));
 		}
 		case 4: {
 			const name = item.file_item?.file_name || "file";
 			if (!cfg.downloadFile) return segment.text(`[文件: ${name}]`);
-			const buffer = await downloadItemMedia(client, item.file_item, "file_item");
+			const buffer = await downloadItemMedia(cfg, client, item.file_item, "file_item");
 			return segment.file(b64(buffer), { name });
 		}
 		case 5: {
-			const buffer = await downloadItemMedia(client, item.video_item, "video_item");
+			const buffer = await downloadItemMedia(cfg, client, item.video_item, "video_item");
 			return segment.video(b64(buffer));
 		}
 		case 11:
@@ -635,43 +544,34 @@ const applyPartial = (elements, ref) => {
 	if (!p) return elements;
 	return elements.map((el) => el.type === "text" ? segment.text(String(el.text || "").slice(Number(p.startindex) || 0, Number(p.endindex) || undefined)) : el);
 };
-/**
-* 解析 ilink 消息条目为 karin 元素
-* @param lookupRef 引用还原 仅携带 svr_id 时从本地缓存取已收到的消息元素
-* @returns 元素数组与引用消息ID
-*/
+/** 解析 ilink 消息条目 lookupRef 用于引用还原 */
 const parseItems = async (cfg, client, itemList = [], lookupRef) => {
 	const quote = collectRefs(itemList);
 	const elements = [];
-	/** 解析条目并追加有效元素 */
+	/** 解析条目并追加有效元素 单条失败只跳过 避免卡住整个账号 */
 	const append = async (items) => {
 		for (const item of items) {
-			const element = await parseItem(cfg, client, item);
-			if (element) elements.push(element);
+			try {
+				const element = await parseItem(cfg, client, item);
+				if (element) elements.push(element);
+			} catch (error) {
+				logger.error(`[微信Claw] 消息条目解析失败: ${error.message}`);
+			}
 		}
 	};
 	if (quote.items.length) {
 		elements.push(segment.reply(quote.messageId));
 		await append([...quote.items, ...itemList]);
-	} else if (lookupRef) {
-		/** 新版客户端引用只携带 svr_id 从本地缓存还原引用内容 */
-		const cached = applyPartial(lookupRef(quote.messageId), itemList[0]?.ref_msg || {});
+	} else {
+		/** 新版引用仅带 svr_id 从本地缓存还原 */
+		const cached = applyPartial(lookupRef ? lookupRef(quote.messageId) : [], itemList[0]?.ref_msg || {});
 		if (cached.length) {
 			elements.push(segment.reply(quote.messageId));
 			elements.push(...cached);
 		}
 		await append(itemList);
-		return {
-			elements,
-			quoteId: quote.messageId
-		};
-	} else {
-		await append(itemList);
 	}
-	return {
-		elements,
-		quoteId: quote.items.length ? quote.messageId : ""
-	};
+	return elements;
 };
 /** 文本条目 */
 const textItem = (text) => ({
@@ -711,20 +611,17 @@ const nodeElements = (node) => {
 	if (node.subType !== "fake") return [];
 	return (node.message ?? []).map((element) => typeof element === "string" ? segment.text(element) : element);
 };
-/**
-* karin 元素转 ilink 消息条目批次
-* 文本合并为一批 多媒体各自一批 保持顺序
-*/
-const toBatches = async (client, peerId, elements, nodes = []) => {
+/** karin 元素转 ilink 消息批次 文本合并 多媒体各自一批 */
+const toBatches = async (client, peerId, elements) => {
 	const batches = [];
-	const nodeQueue = [...nodes];
+	const nodeQueue = [];
 	const texts = [];
 	const flush = () => {
 		const text = texts.join("").trim();
 		if (text) batches.push([textItem(text)]);
 		texts.length = 0;
 	};
-	/** 上传媒体并入批 失败仅记录日志不发送占位消息 */
+	/** 上传媒体并入批 失败仅记日志 */
 	const pushUpload = async (file, name, kind, label, fallback = "") => {
 		flush();
 		try {
@@ -769,28 +666,33 @@ const toBatches = async (client, peerId, elements, nodes = []) => {
 };
 
 // src/core/history.ts
-/** 每个会话保留的历史消息条数上限 */
+/** 每个会话历史条数上限 */
 const HISTORY_MAX = 200;
 const dbKey = (botId) => `wxoc:history:${botId}`;
 /** 读取账号历史 */
 const read = async (botId) => await db.get(dbKey(botId)) || {};
-/**
-* 历史消息存储 (Karin kv 数据库)
-*/
+/** 写队列 串行化读改写 避免并发覆盖 */
+let tail = Promise.resolve();
+/** 历史消息存储 (Karin kv 数据库) */
 const history = {
-	/** 保存历史消息 每个会话超出上限裁剪最旧的 */
-	async save(botId, raw) {
-		if (!botId || !raw?.messageId) return;
-		const peer = raw.contact?.peer;
-		if (!peer) return;
-		const data = await read(botId);
-		const list = data[peer] || [];
-		const index = list.findIndex((item) => item.messageId === raw.messageId);
-		if (index !== -1) list[index] = raw;
-		else list.push(raw);
-		if (list.length > HISTORY_MAX) list.splice(0, list.length - HISTORY_MAX);
-		data[peer] = list;
-		await db.set(dbKey(botId), data);
+	/** 保存历史消息 超出上限裁剪最旧 */
+	save(botId, raw) {
+		const run = async () => {
+			if (!botId || !raw?.messageId) return;
+			const peer = raw.contact?.peer;
+			if (!peer) return;
+			const data = await read(botId);
+			const list = data[peer] || [];
+			const index = list.findIndex((item) => item.messageId === raw.messageId);
+			if (index !== -1) list[index] = raw;
+			else list.push(raw);
+			if (list.length > HISTORY_MAX) list.splice(0, list.length - HISTORY_MAX);
+			data[peer] = list;
+			await db.set(dbKey(botId), data);
+		};
+		const next = tail.then(run);
+		tail = next.catch(() => {});
+		return next;
 	},
 	/** 获取单条历史消息 */
 	async get(botId, messageId) {
@@ -802,7 +704,7 @@ const history = {
 		}
 		return null;
 	},
-	/** 获取会话历史消息 startMsgId 为空取最新 count 条 否则取该消息及其之前的 count 条 按时间新→旧排序 */
+	/** 获取会话历史 startMsgId 为空取最新 count 条 否则取该消息及之前 新→旧 */
 	async list(botId, userId, startMsgId, count) {
 		if (!botId || !userId) return [];
 		const list = (await read(botId))[userId] || [];
@@ -826,19 +728,20 @@ const history = {
 
 // src/core/state.ts
 const hashKey = (botId) => `karin:wechat-oc:${botId}`;
-/**
-* 账号状态存储 (syncBuf / contextToken)
-*/
+/** 读取哈希字段 失败仅记录日志 */
+const hget = async (botId, field) => {
+	try {
+		return await redis.hGet(hashKey(botId), field) || "";
+	} catch (error) {
+		logger.error(`[微信Claw] 读取 ${field} 失败: ${error.message}`);
+		return "";
+	}
+};
+/** 账号状态存储 (syncBuf / contextToken) */
 const state = {
 	/** 获取长轮询游标 */
 	async getSyncBuf(botId) {
-		if (!botId) return "";
-		try {
-			return await redis.hGet(hashKey(botId), "syncBuf") || "";
-		} catch (error) {
-			logger.error(`[微信Claw] 读取 syncBuf 失败: ${error.message}`);
-			return "";
-		}
+		return botId ? hget(botId, "syncBuf") : "";
 	},
 	/** 保存长轮询游标 */
 	async setSyncBuf(botId, syncBuf) {
@@ -848,12 +751,7 @@ const state = {
 	/** 获取会话上下文 token */
 	async getContext(botId, userId) {
 		if (!botId || !userId) return "";
-		try {
-			return await redis.hGet(hashKey(botId), `context:${userId}`) || "";
-		} catch (error) {
-			logger.error(`[微信Claw] 读取 contextToken 失败: ${error.message}`);
-			return "";
-		}
+		return hget(botId, `context:${userId}`);
 	},
 	/** 保存会话上下文 token */
 	async setContext(botId, userId, contextToken) {
@@ -868,44 +766,23 @@ const state = {
 	/** 记录联系人昵称 */
 	async setContact(botId, userId, name) {
 		if (!botId || !userId || !name) return;
-		await redis.hSet(hashKey(botId), `contact:${userId}`, JSON.stringify({
-			name,
-			time: Date.now()
-		}));
+		/** shortcut: 旧数据为 JSON 字符串，收到新消息后自动覆盖为新格式 */
+		await redis.hSet(hashKey(botId), `contact:${userId}`, name);
 	},
-	/** 获取单个联系人 */
+	/** 获取单个联系人昵称 */
 	async getContact(botId, userId) {
-		if (!botId || !userId) return null;
-		try {
-			const raw = await redis.hGet(hashKey(botId), `contact:${userId}`);
-			if (!raw) return null;
-			const data = JSON.parse(raw);
-			return {
-				name: data.name || "",
-				time: data.time || 0
-			};
-		} catch {
-			return null;
-		}
+		if (!botId || !userId) return "";
+		return hget(botId, `contact:${userId}`);
 	},
 	/** 获取全部联系人 */
 	async getContacts(botId) {
 		if (!botId) return [];
 		try {
 			const all = await redis.hGetAll(hashKey(botId));
-			const contacts = [];
-			for (const [key, raw] of Object.entries(all || {})) {
-				if (!key.startsWith("contact:")) continue;
-				try {
-					const data = JSON.parse(raw);
-					contacts.push({
-						userId: key.slice(8),
-						name: data.name || "",
-						time: data.time || 0
-					});
-				} catch {}
-			}
-			return contacts;
+			return Object.entries(all || {}).filter(([key]) => key.startsWith("contact:")).map(([key, name]) => ({
+				userId: key.slice(8),
+				name
+			}));
 		} catch (error) {
 			logger.error(`[微信Claw] 读取联系人失败: ${error.message}`);
 			return [];
@@ -931,7 +808,7 @@ var WechatAdapter = class extends AdapterBase {
 	#offline;
 	/** 消息去重缓存 */
 	#seen = new Map();
-	/** 消息缓存 供 getMsg 使用 */
+	/** 消息缓存 */
 	#cache = new Map();
 	/** 正在输入状态 */
 	#typing = new Map();
@@ -942,7 +819,9 @@ var WechatAdapter = class extends AdapterBase {
 		this.data = account;
 		this.client = new WechatClient({
 			cfg,
-			token: account.token
+			botId: account.botId,
+			token: account.token,
+			baseUrl: account.baseUrl
 		});
 		this.adapter.name = "WeixinClaw";
 		this.adapter.version = dir.version;
@@ -956,13 +835,13 @@ var WechatAdapter = class extends AdapterBase {
 		this.account.uin = account.botId;
 		this.account.name = account.nickname || account.botId;
 		this.account.avatar = cfg.botAvatar;
-		/** karin 预留的原生方法出口 指向适配器自身 供 e.bot.super 调用扩展方法 */
+		/** 供 e.bot.super 调用扩展方法 */
 		this.super = this;
 	}
 	/** 注册并启动消息轮询 */
 	async start() {
 		this.adapter.index = registerBot("other", this);
-		/** 通知服务端上线 不阻塞启动 */
+		/** 通知上线 不阻塞 */
 		this.client.notify(true).catch(() => {});
 		this.#poll();
 	}
@@ -970,7 +849,7 @@ var WechatAdapter = class extends AdapterBase {
 	async destroy() {
 		this.stop = true;
 		unregisterBot("index", this.adapter.index);
-		/** 通知服务端下线 不阻塞 */
+		/** 通知下线 不阻塞 */
 		this.client.notify(false).catch(() => {});
 	}
 	/** 下线通知 */
@@ -993,7 +872,7 @@ var WechatAdapter = class extends AdapterBase {
 	/** 消息轮询 */
 	async #poll() {
 		let errors = 0;
-		/** 下轮长轮询超时 优先使用服务端建议值 */
+		/** 优先用服务端建议的超时 */
 		let pollTimeout = this.#cfg.longPollTimeout;
 		while (!this.stop) {
 			try {
@@ -1002,7 +881,7 @@ var WechatAdapter = class extends AdapterBase {
 				pollTimeout = result.longpolling_timeout_ms || this.#cfg.longPollTimeout;
 				if (errors >= 3) logger.bot("info", this.selfId, `[微信Claw] 网络恢复 (共重试${errors}次)`);
 				errors = 0;
-				/** 全部处理成功后才推进游标 避免处理失败丢消息 */
+				/** 全部成功后才推进游标 避免丢消息 */
 				for (const msg of result.msgs || []) {
 					if (this.stop) return;
 					await this.#onMessage(msg);
@@ -1017,10 +896,9 @@ var WechatAdapter = class extends AdapterBase {
 					await this.#offline(this.selfId, `登录凭证已失效: ${message}`);
 					return;
 				}
-				if (/timeout/i.test(message) || error.name === "AbortError") continue;
 				errors++;
 				const ms = Math.min(errors * 5e3, 3e5);
-				/** 前3次逐条报 之后每10次汇总一条 避免刷屏 */
+				/** 前3次逐条报 之后每10次汇总 避免刷屏 */
 				if (errors <= 3 || errors % 10 === 0) {
 					logger.bot("warn", this.selfId, `[微信Claw] 轮询断开 (第${errors}次重连 休眠${ms / 1e3}s): ${message}`);
 				}
@@ -1036,10 +914,10 @@ var WechatAdapter = class extends AdapterBase {
 		const dedupKey = `${this.selfId}:${messageId}:${msg.client_id || ""}`;
 		if (this.#seen.has(dedupKey)) return;
 		if (msg.context_token) await state.setContext(this.selfId, userId, msg.context_token);
-		/** 记录联系人昵称 供好友列表使用 */
+		/** 记录联系人昵称 */
 		if (msg.from_user_name) await state.setContact(this.selfId, userId, msg.from_user_name);
 		/** 引用还原 仅携带 svr_id 时从本地缓存取 */
-		const { elements } = await parseItems(this.#cfg, this.client, msg.item_list, (id) => this.#cache.get(id)?.elements || []);
+		const elements = await parseItems(this.#cfg, this.client, msg.item_list, (id) => this.#cache.get(id)?.elements || []);
 		if (!elements.length) return;
 		const nickname = msg.from_user_name || this.account.name;
 		const contact = contactFriend(userId, nickname);
@@ -1069,20 +947,24 @@ var WechatAdapter = class extends AdapterBase {
 			this.#seen.delete(this.#seen.keys().next().value);
 		}
 	}
-	/** 缓存消息 内存快路径 + 持久化到 Redis 供 getMsg / 引用消息 / 历史消息获取 */
-	#cacheMessage(raw) {
+	/** 写入内存缓存 10 分钟过期 上限 100 条 */
+	#remember(raw) {
 		this.#cache.set(raw.messageId, raw);
 		setTimeout(() => this.#cache.delete(raw.messageId), 10 * 60 * 1e3);
 		while (this.#cache.size > 100) {
 			const first = this.#cache.keys().next().value;
 			this.#cache.delete(first);
 		}
+	}
+	/** 缓存消息 内存 + 历史存储 供 getMsg / 引用 / 历史消息用 */
+	#cacheMessage(raw) {
+		this.#remember(raw);
 		history.save(this.selfId, raw).catch((error) => {
 			logger.bot("warn", this.selfId, `[微信Claw] 保存历史消息失败: ${error.message}`);
 		});
 	}
-	/** 发送消息 */
-	async sendMsg(contact, elements, retryCount = 0) {
+	/** shortcut: 批次发到一半失败时 karin 外层重试会重发已发出的批次，出现重复消息时改为返回部分成功结果 */
+	async sendMsg(contact, elements) {
 		if (contact.scene !== "friend") throw new Error("微信Claw仅支持好友私聊");
 		const peerId = contact.peer;
 		const contextToken = await state.getContext(this.selfId, peerId);
@@ -1102,7 +984,7 @@ var WechatAdapter = class extends AdapterBase {
 			}
 			const messageId = String(results[0]?.msg?.message_id || results[0]?.message_id || uuid().slice(0, 20));
 			if (this.#cfg.debug) {
-				logger.bot("debug", this.selfId, `[微信Claw] 发送消息: ${sanitizeLog(JSON.stringify(results))}`);
+				logger.bot("debug", this.selfId, `[微信Claw] 发送消息: ${JSON.stringify(results)}`);
 			}
 			/** 发送的消息也存入历史 */
 			this.#cacheMessage({
@@ -1121,9 +1003,7 @@ var WechatAdapter = class extends AdapterBase {
 				messageTime: Date.now()
 			};
 		} catch (error) {
-			if (retryCount > 0) return this.sendMsg(contact, elements, retryCount - 1);
-			const message = error.message || "";
-			if (message.includes("ret=-2")) {
+			if (error.ret === -2) {
 				await state.clearContext(this.selfId, peerId);
 				throw new Error("上下文 contextToken 已过期 请先让对方给你发一条消息");
 			}
@@ -1141,7 +1021,7 @@ var WechatAdapter = class extends AdapterBase {
 		}
 		if (!messageId) throw new Error("合并转发消息为空");
 		/** 缓存合成消息 供 getForwardMsg / sendLongMsg 使用 */
-		this.#cache.set(messageId, {
+		this.#remember({
 			time: Date.now(),
 			messageId,
 			messageSeq: Number(messageId) || 0,
@@ -1165,7 +1045,7 @@ var WechatAdapter = class extends AdapterBase {
 		if (!raw) throw new Error("长消息内容不存在或已过期");
 		return this.sendMsg(contact, raw.elements);
 	}
-	/** 构造资源ID 协议不支持仅上传 降级为实际发送合并转发 */
+	/** 协议不支持仅上传 降级为发送合并转发 */
 	async createResId(contact, elements) {
 		const { forwardId } = await this.sendForwardMsg(contact, elements);
 		return forwardId;
@@ -1183,22 +1063,25 @@ var WechatAdapter = class extends AdapterBase {
 	async downloadFile(options) {
 		const root = path.join(dir.karinPath, "data", "downloads");
 		await mkdir(root, { recursive: true });
+		let buffer;
+		let fileName = options?.fileName || "";
 		if (options && "base64" in options && options.base64) {
-			const fileName = options.fileName || createHash("md5").update(options.base64).digest("hex");
-			const filePath = path.join(root, fileName);
-			await writeFile(filePath, Buffer.from(options.base64, "base64"));
-			return { filePath };
+			buffer = Buffer.from(options.base64, "base64");
+			fileName ||= createHash("md5").update(options.base64).digest("hex");
+		} else if (options?.url) {
+			const response = await http({
+				url: options.url,
+				method: "get",
+				responseType: "arraybuffer",
+				timeout: this.#cfg.apiTimeout
+			}, "下载文件失败");
+			buffer = Buffer.from(response.data);
+			const ext = path.extname(new URL(options.url).pathname) || ".bin";
+			fileName ||= `${createHash("md5").update(buffer).digest("hex")}${ext}`;
+		} else {
+			throw new Error("downloadFile 需要 url 或 base64");
 		}
-		if (!options?.url) throw new Error("downloadFile 需要 url 或 base64");
-		const response = await http({
-			url: options.url,
-			method: "get",
-			responseType: "arraybuffer"
-		}, "下载文件失败");
-		const buffer = Buffer.from(response.data);
-		const ext = path.extname(new URL(options.url).pathname) || ".bin";
-		const fileName = options.fileName || `${createHash("md5").update(buffer).digest("hex")}${ext}`;
-		const filePath = path.join(root, fileName);
+		const filePath = path.join(root, path.basename(fileName));
 		await writeFile(filePath, buffer);
 		return { filePath };
 	}
@@ -1206,22 +1089,24 @@ var WechatAdapter = class extends AdapterBase {
 	async recallMsg() {
 		throw new Error("微信Claw协议不支持撤回消息");
 	}
-	/** 获取消息 提供 messageId 时查缓存和历史文件未提供时返回该会话最新一条 */
+	/** 获取消息 不传 messageId 取会话最新一条 */
 	async getMsg(contact, messageId) {
-		const id = typeof contact === "string" ? contact : messageId || "";
+		const id = typeof contact === "string" ? contact : messageId;
 		if (id) {
-			return this.#cache.get(id) || await history.get(this.selfId, id);
+			const raw = this.#cache.get(id) || await history.get(this.selfId, id);
+			if (!raw) throw new Error("未找到消息");
+			return raw;
 		}
 		if (typeof contact === "string") throw new Error("获取消息需要提供消息ID");
 		const [raw] = await history.list(this.selfId, contact.peer, "", 1);
 		if (!raw) throw new Error("未找到历史消息");
 		return raw;
 	}
-	/** 获取历史消息 从本地历史文件读取 startMsgId 为空取最新 count 条 */
+	/** 获取历史消息 startMsgId 为空取最新 count 条 */
 	async getHistoryMsg(contact, startMsgId, count = 1) {
 		return history.list(this.selfId, contact.peer, startMsgId ? String(startMsgId) : "", Math.max(1, count || 1));
 	}
-	/** 获取头像url 支持配置头像 bot用botAvatar 其余用userAvatar */
+	/** 获取头像url bot 用 botAvatar 其余用 userAvatar */
 	async getAvatarUrl(userId = this.selfId) {
 		return userId === this.selfId ? this.#cfg.botAvatar : this.#cfg.userAvatar;
 	}
@@ -1231,14 +1116,14 @@ var WechatAdapter = class extends AdapterBase {
 	}
 	/** 获取陌生人信息 */
 	async getStrangerInfo(targetId) {
-		const contact = await state.getContact(this.selfId, targetId);
+		const nick = await state.getContact(this.selfId, targetId);
 		return {
 			userId: targetId,
 			uid: targetId,
-			nick: contact?.name || ""
+			nick
 		};
 	}
-	/** 获取好友列表 基于已收发消息的联系人缓存 */
+	/** 好友列表 来自联系人缓存 */
 	async getFriendList() {
 		const contacts = await state.getContacts(this.selfId);
 		return contacts.map((contact) => ({
@@ -1263,7 +1148,7 @@ var WechatAdapter = class extends AdapterBase {
 	async getGroupMemberInfo(_groupId, targetId) {
 		throw new Error(`微信Claw不支持群聊 (${targetId})`);
 	}
-	/** 发送"正在输入"状态 返回ownerId 供 stopTyping 使用 */
+	/** 发送"正在输入" 返回 ownerId */
 	async sendTyping(peerId) {
 		const ownerId = uuid().slice(0, 8);
 		let typing = this.#typing.get(peerId);
@@ -1300,7 +1185,7 @@ var WechatAdapter = class extends AdapterBase {
 		typing.autoStop = setTimeout(() => this.stopTyping(peerId), this.#cfg.typingTtl);
 		return ownerId;
 	}
-	/** 停止"正在输入"状态 传入ownerId时仅移除对应触发源 */
+	/** 停止"正在输入" ownerId 仅移除对应触发源 */
 	async stopTyping(peerId, ownerId = null) {
 		const typing = this.#typing.get(peerId);
 		if (!typing) return;
@@ -1330,6 +1215,8 @@ var Manager = class {
 	#connecting = new Set();
 	/** 热加载去抖定时器 */
 	#reloadTimer;
+	/** 网页扫码登录会话 */
+	#logins = new Map();
 	constructor() {
 		/** 监听配置文件 变更后热加载账号 */
 		setTimeout(() => watch(path.join(dir.ConfigDir, "config.json"), () => this.#reload()), 2e3);
@@ -1338,21 +1225,24 @@ var Manager = class {
 	#reload() {
 		clearTimeout(this.#reloadTimer);
 		this.#reloadTimer = setTimeout(async () => {
+			const accounts = config().accounts;
 			const tasks = [];
-			/** 配置中已移除、禁用或凭证变更的账号 断开 */
+			/** 配置中已移除、禁用、凭证或 bot 级配置变更的账号 断开 */
 			for (const [botId, adapter] of this.bots) {
-				const account = config().accounts.find((a) => a.botId === botId);
-				if (!account || account.isDisable || account.token !== adapter.data.token || account.baseUrl !== adapter.data.baseUrl) {
+				const account = accounts.find((a) => a.botId === botId);
+				const changed = account && JSON.stringify(botConfig(account)) !== JSON.stringify(botConfig(adapter.data));
+				if (!account || account.isDisable || account.token !== adapter.data.token || account.baseUrl !== adapter.data.baseUrl || changed) {
 					tasks.push(this.destroy(botId));
 				}
 			}
-			/** 新增或重新启用的账号 连接 */
-			for (const account of config().accounts) {
-				if (!account.token || account.isDisable || this.bots.has(account.botId) || this.#connecting.has(account.botId)) continue;
-				tasks.push(this.connect(account));
-			}
-			if (!tasks.length) return;
 			await Promise.all(tasks);
+			/** 新增或重新启用的账号 连接 需等断开完成后再判断 */
+			const connects = [];
+			for (const account of accounts) {
+				if (!account.token || account.isDisable || this.bots.has(account.botId) || this.#connecting.has(account.botId)) continue;
+				connects.push(this.connect(account));
+			}
+			await Promise.all(connects);
 		}, 1e3);
 	}
 	/** 生成新的账号ID 9位数字 */
@@ -1367,16 +1257,8 @@ var Manager = class {
 	findAccount(input) {
 		const accounts = config().accounts;
 		const index = Number(input) - 1;
-		if (Number.isInteger(index) && index >= 0 && index < accounts.length) {
-			return {
-				account: accounts[index],
-				accounts
-			};
-		}
-		return {
-			account: accounts.find((a) => a.botId === input || a.userId === input || a.nickname === input),
-			accounts
-		};
+		if (Number.isInteger(index) && index >= 0 && index < accounts.length) return accounts[index];
+		return accounts.find((a) => a.botId === input || a.userId === input || a.nickname === input);
 	}
 	/** 启动时并行加载所有账号 */
 	async load() {
@@ -1384,28 +1266,33 @@ var Manager = class {
 		if (!accounts.length) return;
 		await Promise.all(accounts.map((account) => this.connect(account)));
 	}
-	/** 连接账号 直接创建适配器 凭证失效由轮询循环下线处理兜底 */
+	/** 连接账号 凭证失效由轮询下线兜底 */
 	async connect(account) {
-		if (!account.token) return {
-			needLogin: true,
-			error: "缺少登录凭证"
-		};
-		/** 已在连接中直接放行 避免登录流程与热加载并发重复连接 */
-		if (this.#connecting.has(account.botId) || this.bots.has(account.botId)) return { success: true };
+		if (!account.token) return { error: "缺少登录凭证" };
+		/** 已在连接中直接放行 避免重复连接 */
+		if (this.#connecting.has(account.botId) || this.bots.has(account.botId)) return {};
 		this.#connecting.add(account.botId);
 		try {
-			await this.#create(account, config());
-			return { success: true };
+			await this.#create(account);
+			return {};
+		} catch (error) {
+			logger.error(`[微信Claw] ${account.botId} 连接失败: ${error.message}`);
+			return { error: error.message };
 		} finally {
 			this.#connecting.delete(account.botId);
 		}
 	}
-	/** 创建并启动适配器 已存在则先停止旧的 */
-	async #create(account, cfg) {
+	/** 创建并启动适配器 已存在先停旧的 失败回滚登记 */
+	async #create(account) {
 		await this.destroy(account.botId);
-		const adapter = new WechatAdapter(cfg, account, (botId, message) => this.#onOffline(botId, message));
+		const adapter = new WechatAdapter(botConfig(account), account, (botId, message) => this.#onOffline(botId, message));
 		this.bots.set(account.botId, adapter);
-		await adapter.start();
+		try {
+			await adapter.start();
+		} catch (error) {
+			this.bots.delete(account.botId);
+			throw error;
+		}
 	}
 	/** 停止并移除适配器 */
 	async destroy(botId) {
@@ -1419,57 +1306,114 @@ var Manager = class {
 		await this.destroy(account.botId);
 		await state.clear(account.botId);
 		await history.clear(account.botId);
-		saveConfig({ accounts: config().accounts.filter((a) => a !== account) });
+		await clearCalls(account.botId);
+		saveConfig({ accounts: config().accounts.filter((a) => a.botId !== account.botId) });
 	}
 	/** 账号下线处理 */
 	async #onOffline(botId, message) {
 		const adapter = this.bots.get(botId);
 		if (adapter) await adapter.offlineNotice(message);
-		const account = config().accounts.find((a) => a.botId === botId);
+		/** config() 每次读盘返回新对象 必须改同一份数组再保存 */
+		const accounts = config().accounts;
+		const account = accounts.find((a) => a.botId === botId);
 		if (account) {
 			account.token = "";
 			account.isDisable = true;
-			saveConfig({ accounts: config().accounts });
+			saveConfig({ accounts });
 		}
 		await this.destroy(botId);
 	}
-	/** 扫码登录 消息带序号时重登指定账号 保留其 botId 与数据 */
-	async login(e) {
+	/** 扫码登录 seq 为重登账号序号 保留其 botId 与数据 */
+	async login(e, seq) {
 		let target;
-		const seq = e.msg.match(/^#?[cC][lL][aA][wW]登录\s*(\d+)$/)?.[1];
 		if (seq) {
-			target = this.findAccount(seq).account;
+			target = this.findAccount(seq);
 			if (!target) {
 				await e.reply("未找到该账号，用 #Claw账号列表 查看序号");
 				return false;
 			}
 		}
 		const client = new WechatClient({ cfg: config() });
-		let qr;
-		try {
-			qr = await client.getQRCode();
-		} catch (error) {
-			await e.reply(`获取二维码失败: ${error.message}`);
-			return false;
-		}
-		if (!qr?.qrcode || !qr?.qrcode_img_content) {
-			await e.reply("获取二维码失败");
+		const qr = await this.#getQR(client);
+		if ("error" in qr) {
+			await e.reply(qr.error);
 			return false;
 		}
 		await this.#showQR(e, qr);
+		const { account, error } = await this.#pollLogin(client, qr.qrcode, target);
+		if (!account) {
+			await e.reply(error || "登录失败");
+			return false;
+		}
+		if (error) {
+			await e.reply(`微信Claw登录成功但连接失败: ${error}`);
+			return false;
+		}
+		await e.reply(`微信Claw登录成功: ${account.nickname}`);
+		return true;
+	}
+	/** 网页发起扫码登录 结果后台轮询写回会话 */
+	async startWebLogin(seq) {
+		const target = seq ? this.findAccount(seq) : undefined;
+		if (seq && !target) return { error: "未找到该账号" };
+		const client = new WechatClient({ cfg: config() });
+		const qr = await this.#getQR(client);
+		if ("error" in qr) return qr;
+		const session = {
+			id: uuid(),
+			image: await QRCode.toDataURL(qr.qrcode_img_content, {
+				width: 300,
+				margin: 2
+			}),
+			status: "waiting",
+			message: "等待扫码中"
+		};
+		this.#logins.set(session.id, session);
+		this.#pollLogin(client, qr.qrcode, target, session).then(({ account, error }) => {
+			session.status = account && !error ? "done" : "failed";
+			session.message = error || "登录成功";
+			session.account = account;
+		}).catch((error) => {
+			session.status = "failed";
+			session.message = error.message;
+		}).finally(() => {
+			/** 结果保留一分钟供页面读取 */
+			setTimeout(() => this.#logins.delete(session.id), 6e4).unref();
+		});
+		return session;
+	}
+	/** 查询网页扫码登录会话 */
+	getWebLogin(id) {
+		return this.#logins.get(id);
+	}
+	/** 获取登录二维码 失败返回错误信息 */
+	async #getQR(client) {
+		try {
+			const qr = await client.getQRCode();
+			if (!qr?.qrcode || !qr?.qrcode_img_content) return { error: "获取二维码失败" };
+			return qr;
+		} catch (error) {
+			return { error: `获取二维码失败: ${error.message}` };
+		}
+	}
+	/** 轮询扫码状态 成功返回账号 失败返回错误信息 */
+	async #pollLogin(client, qrcode, target, session) {
 		/** 登录等待时长 5 分钟 */
 		const deadline = Date.now() + 5 * 60 * 1e3;
 		while (Date.now() < deadline) {
 			await sleep(config().qrPollInterval);
 			let status;
 			try {
-				status = await client.pollQRStatus(qr.qrcode);
+				status = await client.pollQRStatus(qrcode);
 			} catch {
 				continue;
 			}
-			if (status.status === "expired") {
-				await e.reply("二维码已过期，请重新登录");
-				return false;
+			if (status.status === "expired") return { error: "二维码已过期，请重新登录" };
+			/** 已扫码待确认 兼容 scaned 拼写 */
+			if (session && status.status.startsWith("scan")) {
+				session.status = "scanned";
+				session.message = "已扫码，请在手机上确认";
+				continue;
 			}
 			if (status.status !== "confirmed") continue;
 			const { bot_token: token, ilink_user_id: userId, ilink_bot_id: accountId, nickname, baseurl } = status;
@@ -1482,12 +1426,12 @@ var Manager = class {
 				baseurl
 			}, target);
 			const result = await this.connect(account);
-			if (!result.success) throw new Error(result.error);
-			await e.reply(`微信Claw登录成功: ${account.nickname}`);
-			return true;
+			return result.error ? {
+				account,
+				error: result.error
+			} : { account };
 		}
-		await e.reply("登录超时，请重新尝试");
-		return false;
+		return { error: "登录超时，请重新尝试" };
 	}
 	/** 展示登录二维码 */
 	async #showQR(e, qr) {
@@ -1505,16 +1449,16 @@ var Manager = class {
 			const image = (await QRCode.toDataURL(link, {
 				width: 300,
 				margin: 2
-			})).replace(/^data:image\/png;base64,/, "");
+			})).split(",")[1];
 			await e.reply([segment.text("请使用微信扫码登录"), segment.image(`base64://${image}`)]);
 		} catch {
 			await e.reply(`请扫码登录 或访问链接: ${link}`);
 		}
 	}
-	/** 保存扫码登录结果 target 为指定重登的既有账号 保留其 botId 与数据 */
+	/** 保存登录结果 target 为重登的既有账号 保留其 botId 与数据 */
 	async #saveLogin(status, target) {
 		const accounts = config().accounts;
-		const account = target || accounts.find((a) => a.userId === status.ilink_user_id);
+		const account = target ? accounts.find((a) => a.botId === target.botId) : accounts.find((a) => a.userId === status.ilink_user_id);
 		if (account) {
 			account.token = status.bot_token;
 			account.userId = status.ilink_user_id;
@@ -1548,7 +1492,7 @@ var Manager = class {
 	}
 	/** 删除账号 */
 	async removeAccount(input) {
-		const { account } = this.findAccount(input);
+		const account = this.findAccount(input);
 		if (!account) return "未找到账号，用 #Claw账号列表 查看";
 		const name = account.nickname || account.botId;
 		await this.remove(account);
@@ -1556,15 +1500,19 @@ var Manager = class {
 	}
 	/** 禁用/启用账号 */
 	async toggleAccount(input, disable) {
-		const { account, accounts } = this.findAccount(input);
+		const account = this.findAccount(input);
 		if (!account) return "未找到账号，用 #Claw账号列表 查看";
 		if (account.isDisable === disable) return `账号已是${disable ? "禁用" : "启用"}状态`;
 		if (disable) await this.destroy(account.botId);
-		account.isDisable = disable;
+		const accounts = config().accounts;
+		const current = accounts.find((a) => a.botId === account.botId);
+		if (current) current.isDisable = disable;
 		saveConfig({ accounts });
 		return `已${disable ? "禁用" : "启用"} ${account.nickname || account.botId}`;
 	}
 };
 const manager = new Manager();
+/** 启动时加载账号 */
+manager.load();
 
-export { manager as t };
+export { calls as n, manager as t };

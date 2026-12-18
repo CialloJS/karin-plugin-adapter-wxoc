@@ -1,4 +1,4 @@
-import { i as sleep, t as config } from "./config-YI0H73zc.js";
+import { a as sleep, n as config } from "./config-APaOqPe-.js";
 import { dir } from "./dir.js";
 import { checkPkgUpdate, karin, logger, restartDirect, updatePkg } from "node-karin";
 import { scheduleJob } from "node-schedule";
@@ -15,7 +15,7 @@ async function checkUpdate() {
 	}
 	return `检查更新失败: ${result.error.message}`;
 }
-/** 执行更新 返回结果文本与是否需要重启 */
+/** 执行更新 返回文本与是否需重启 */
 async function performUpdate() {
 	const check = await checkPkgUpdate(dir.name);
 	if (check.status === "no") return {
@@ -38,7 +38,7 @@ async function performUpdate() {
 		needRestart: false
 	};
 }
-/** 按当前配置重建自动更新调度 WebUI 保存后调用 立即生效 */
+/** 重建自动更新调度 WebUI 保存后调用 */
 function restartAutoUpdate(task) {
 	task.schedule?.cancel();
 	task.schedule = undefined;
@@ -47,7 +47,7 @@ function restartAutoUpdate(task) {
 	task.cron = updateCron;
 	task.schedule = scheduleJob(updateCron, () => autoCheck());
 }
-/** 自动检查并静默更新 更新成功仅打印日志提示重启 不自动重启 */
+/** 静默自动更新 成功仅日志提示重启 */
 async function autoCheck() {
 	try {
 		const result = await checkPkgUpdate(dir.name);
@@ -64,7 +64,7 @@ async function autoCheck() {
 }
 
 // src/apps/update.ts
-/** 自动更新定时任务 按配置 cron 检查 Karin 启动时注册 */
+/** 自动更新定时任务 按配置 cron 检查 */
 const task = karin.task("微信Claw自动更新", config().updateCron, autoCheck, { name: dir.name });
 /** #Claw检查更新 */
 const check = karin.command(/^#?[cC][lL][aA][wW]检查更新$/, async (e) => {
