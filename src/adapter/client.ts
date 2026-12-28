@@ -87,6 +87,10 @@ const clip = (value: unknown, max = 600): string => {
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
+/** 媒体上传超时 按大小估算 至少保留配置的 API 超时（按 128KB/s 下限） */
+const uploadTimeout = (base: number, bytes: number): number =>
+  Math.max(base, Math.ceil(bytes / (128 * 1024)) * 1000)
+
 /** AES 密钥 hex 字符串 */
 const HEX_KEY = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/
 
@@ -260,7 +264,7 @@ export class WechatClient {
       method: 'post',
       data: new Uint8Array(aes.encrypt(buffer, Buffer.from(aesKeyHex, 'hex'))),
       headers: { 'Content-Type': 'application/octet-stream' },
-      timeout: this.cfg.apiTimeout,
+      timeout: uploadTimeout(this.cfg.apiTimeout, buffer.length),
     }, 'CDN 上传失败')
     return String(response.headers?.['x-encrypted-param'] || '')
   }
