@@ -107,7 +107,7 @@ jobs:
           # 处理手动生产模式
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.run_mode }}" = "production" ]; then
             # 手动更新 package.json 版本号
-            npm version ${{ inputs.manual_version }} --no-git-tag-version
+            npm version ${{ inputs.manual_version }} --no-git-tag-version --allow-same-version
             CORE_VERSION="${{ inputs.manual_version }}"
             echo "should_upload_release=true" >> $GITHUB_OUTPUT
             echo "release_tag_name=v${{ inputs.manual_version }}" >> $GITHUB_OUTPUT
@@ -198,7 +198,7 @@ jobs:
       - name: 🎯 应用手动版本号
         if: github.event_name == 'workflow_dispatch' && inputs.run_mode == 'production'
         run: |
-          npm version ${{ inputs.manual_version }} --no-git-tag-version
+          npm version ${{ inputs.manual_version }} --no-git-tag-version --allow-same-version
           echo "✅ 已应用手动版本号：${{ inputs.manual_version }}"
 
       - name: 📦 准备发布产物 (正式版)
