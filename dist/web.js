@@ -1,4 +1,4 @@
-import { n as calls, t as manager } from "./adapter-CcxKw7X9.js";
+import { n as calls, t as manager } from "./adapter-Duh274cL.js";
 import { i as restartAutoUpdate, n as task } from "./update-Bjb39h7g.js";
 import { n as config, r as saveConfig } from "./config-APaOqPe-.js";
 import { dir } from "./dir.js";

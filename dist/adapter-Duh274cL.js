@@ -210,6 +210,8 @@ const clip = (value, max = 600) => {
 	const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
 	return text.length > max ? `${text.slice(0, max)}…` : text;
 };
+/** 媒体上传超时 按大小估算 至少保留配置的 API 超时（按 128KB/s 下限） */
+const uploadTimeout = (base, bytes) => Math.max(base, Math.ceil(bytes / (128 * 1024)) * 1e3);
 /** AES 密钥 hex 字符串 */
 const HEX_KEY = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/;
 /** 解析媒体 AES 密钥 支持 hex 与 base64 */
@@ -396,7 +398,7 @@ var WechatClient = class {
 			method: "post",
 			data: new Uint8Array(encrypt(buffer, Buffer.from(aesKeyHex, "hex"))),
 			headers: { "Content-Type": "application/octet-stream" },
-			timeout: this.cfg.apiTimeout
+			timeout: uploadTimeout(this.cfg.apiTimeout, buffer.length)
 		}, "CDN 上传失败");
 		return String(response.headers?.["x-encrypted-param"] || "");
 	}

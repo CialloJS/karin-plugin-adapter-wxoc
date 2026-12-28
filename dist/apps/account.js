@@ -1,4 +1,4 @@
-import { t as manager } from "../adapter-CcxKw7X9.js";
+import { t as manager } from "../adapter-Duh274cL.js";
 import { karin } from "node-karin";
 
 // src/apps/account.ts
